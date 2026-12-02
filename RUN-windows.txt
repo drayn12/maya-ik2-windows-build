@@ -1,1 +1,47 @@
-maya-ik2 Windows build test file - see workflow for full instructions.
+maya-ik2 Windows build (GitHub Actions, RTX 3090 sm_86)
+==========================================================
+
+This folder is the artifact "maya-ik2-windows-sm86" from the GitHub Actions
+build of alesha-pro/maya-inkling-mini. It contains the engine exe plus the
+Python server and tools. It does NOT contain any model files.
+
+What you need on your PC first
+-------------------------------
+- RTX 3090, driver 610.88 or newer
+- CUDA Toolkit 13.3 installed (you already have this: nvcc 13.3.73).
+  The exe needs cublas64_13.dll from it, which is on PATH after the toolkit
+  install. If you ever see "cublas64_13.dll not found", reinstall / repair
+  the CUDA 13.3 toolkit.
+- Real Python 3.10+ on PATH (NOT the Microsoft Store stub). See the
+  preflight notes: disable the Store app-execution aliases for python.
+- Stop Strata (IQ3_S) and turn Ollama off first - Inkling needs the
+  full 24 GB VRAM.
+
+1. Unzip
+-------
+Unzip this folder to G:\maya-ik2 (so you get G:\maya-ik2\maya-ik2.exe,
+G:\maya-ik2\serve\server.py, etc.)
+
+2. Python deps (once, in any normal cmd)
+----------------------------------------
+pip install numpy jinja2 regex pyyaml tqdm requests pillow psutil "jsonschema>=4.18,<5" huggingface_hub
+
+3. Download the abliterated model pack (Option A, GSQ-RCO IQ3_S, ~15 GB)
+-------------------------------------------------------------------------
+cd /d G:\maya-ik2
+hf download alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf refusal-directions/Inkling-2-Mini-GSQ-RCO-IQ3_S-refusal-direction.gguf dspark-Inkling-2-Mini-Q8_0.gguf mmproj-Inkling-2-Mini-BF16.gguf --local-dir models
+
+python tools\strata_tokenizer.py --gguf models\Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf --out ik2 --chat-template tools\ik2\chat_template.jinja --check
+
+4. Serve it (text only for the first test - vision encoder was NOT built)
+-------------------------------------------------------------------------
+python serve\server.py --engine maya --config docs\inkling2-mini\ik2-mini-gsq-iq3s-uncensored.json --host 127.0.0.1 --port 18000
+
+Then test: curl http://127.0.0.1:18000/v1/models
+Talk to it at http://127.0.0.1:18000/v1 , model inkling-2-mini.
+
+For OpenCode on the NUC, change --host 127.0.0.1 to --host 0.0.0.0, open
+port 18000 in Windows Firewall, and add base URL
+http://192.168.0.116:18000/v1 , model id inkling-2-mini, to opencode.json.
+
+If the exe fails to start, paste the exact error - do not re-download.
