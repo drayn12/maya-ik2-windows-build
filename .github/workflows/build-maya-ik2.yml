@@ -1,0 +1,86 @@
+name: build-maya-ik2-windows
+
+# Builds alesha-pro/maya-inkling-mini (maya-ik2) on a GitHub Windows runner
+# for RTX 3090 (sm_86). No model files are downloaded here.
+# Trigger: push to main (workflow file change) or manual Run workflow.
+# Output: artifact "maya-ik2-windows-sm86" (exe + serve/ + tools/ + docs/).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-maya-ik2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Install CUDA 13.3
+        uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda-toolkit
+        with:
+          cuda: '13.3.0'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas", "thrust", "cublas_dev", "crt", "nvvm", "nvptxcompiler"]'
+          use-github-cache: false
+          use-local-cache: false
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: x64
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Show tool versions
+        run: |
+          nvcc --version
+          cmake --version
+          ninja --version
+          python --version
+
+      - name: Clone maya-inkling-mini
+        run: git clone --depth 1 https://github.com/alesha-pro/maya-inkling-mini.git upstream
+
+      - name: Install Python deps
+        run: pip install numpy jinja2 regex pyyaml tqdm requests pillow psutil "jsonschema>=4.18,<5" huggingface_hub
+
+      - name: Configure
+        working-directory: upstream
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DMAYA_BUILD_TESTS=OFF -DMAYA_PORTABLE=ON
+
+      - name: Build maya-ik2
+        working-directory: upstream
+        run: cmake --build build -j 4 --target maya-ik2
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path maya-ik2-windows-sm86 | Out-Null
+          Copy-Item upstream\build\maya-ik2.exe maya-ik2-windows-sm86\
+          Copy-Item -Recurse upstream\serve maya-ik2-windows-sm86\serve
+          Copy-Item -Recurse upstream\tools maya-ik2-windows-sm86\tools
+          Copy-Item -Recurse upstream\docs maya-ik2-windows-sm86\docs
+          Copy-Item upstream\README.md maya-ik2-windows-sm86\README-upstream.md
+          Copy-Item RUN-windows.txt maya-ik2-windows-sm86\RUN-windows.txt
+          Get-ChildItem maya-ik2-windows-sm86 -Recurse | Format-Table FullName, Length -AutoSize | Out-String -Width 200 | Write-Host
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-ik2-windows-sm86
+          path: maya-ik2-windows-sm86
+          retention-days: 30
+          if-no-files-found: error
