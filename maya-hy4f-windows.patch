@@ -342,3 +342,24 @@ index 12636ad..935d4e2 100644
    find_package(Threads REQUIRED)
    target_link_libraries(hy4f_vision PUBLIC Threads::Threads)
  
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 960af04..fb27353 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -25,6 +25,16 @@ if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
+   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+ endif()
+ 
++if(MSVC)
++  # CUDA 13's CCCL (libcu++, <cuda/std/...>) is a hard error under cl.exe's
++  # traditional preprocessor; the standard-conforming one is required, for
++  # plain C++ files and for nvcc's host-compiler invocations alike.
++  add_compile_options(
++    $<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor>
++    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>
++  )
++endif()
++
+ # The prebuilt release (setup.py downloads it, so users need no compiler): ggml's CPU backend for any AVX2 CPU
+ # instead of this machine's (Strata's own AVX-512 kernels are per-file and chosen at run time either way), and
+ # the MSVC runtime linked in, so no Visual C++ redistributable is needed.
