@@ -327,3 +327,18 @@ index f134fbe..538321e 100644
                  if (n <= 0) break;
                  buf.append(chunk, (size_t) n);
                  size_t at = 0;
+diff --git a/cmake/glm_dsa.d/97-hy4f-vision.cmake b/cmake/glm_dsa.d/97-hy4f-vision.cmake
+index 12636ad..935d4e2 100644
+--- a/cmake/glm_dsa.d/97-hy4f-vision.cmake
++++ b/cmake/glm_dsa.d/97-hy4f-vision.cmake
+@@ -8,7 +8,9 @@ if(STRATA_ENABLE_CUDA AND TARGET strata_kernels AND TARGET strata_engine)
+     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+   target_link_libraries(hy4f_vision PUBLIC strata_engine strata_kernels CUDA::cudart CUDA::cublas)
+   set_target_properties(hy4f_vision PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON)
+-  set_source_files_properties(src/hy4f/hy4f_vision_pre.cpp PROPERTIES COMPILE_OPTIONS "-Wno-unused-but-set-variable")
++  if(NOT MSVC)
++    set_source_files_properties(src/hy4f/hy4f_vision_pre.cpp PROPERTIES COMPILE_OPTIONS "-Wno-unused-but-set-variable")
++  endif()
+   find_package(Threads REQUIRED)
+   target_link_libraries(hy4f_vision PUBLIC Threads::Threads)
+ 
