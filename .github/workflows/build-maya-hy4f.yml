@@ -1,0 +1,87 @@
+name: build-maya-hy4f-windows
+
+# Windows (MSVC + CUDA 13.3) build of alesha-pro/project-maya, hy4-flash branch,
+# with the Windows port patch (maya-hy4f-windows.patch) applied.
+# Produces maya-hy4f.exe for one RTX 3090 (sm_86) + the serve/ scripts and
+# Hy4 configs. Text/vision encoder is NOT built (no llama.cpp vision build);
+# the IQ2-NVMe config runs text-only.
+#
+# Trigger: push this file, or Run workflow by hand.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-maya-hy4f.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - name: Check out this repo (patch + run files)
+        uses: actions/checkout@v4
+
+      - name: Install CUDA 13.3
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '13.3.0'
+          method: 'network'
+          sub-packages: '["nvcc","cudart","cublas","thrust","cublas_dev","crt","nvvm","nvptxcompiler"]'
+          use-github-cache: false
+          use-prime-cache: false
+
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: x64
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Show versions
+        run: |
+          nvcc --version
+          cmake --version
+          ninja --version
+          python --version
+
+      - name: Clone project-maya (hy4-flash branch)
+        run: git clone --depth 1 --branch hy4-flash https://github.com/alesha-pro/project-maya.git upstream
+
+      - name: Apply Windows port patch
+        run: git -C upstream apply ../maya-hy4f-windows.patch
+
+      - name: Configure (CUDA, sm_86, portable/static MSVC runtime, no tests)
+        run: cmake -S upstream -B upstream/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_PORTABLE=ON -DSTRATA_BUILD_TESTS=OFF
+
+      - name: Build maya-hy4f
+        run: cmake --build upstream/build -j 4 --target maya-hy4f
+
+      - name: Package artifact
+        shell: pwsh
+        run: |
+          $stage = "maya-hy4f-windows-sm86"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item upstream\build\maya-hy4f.exe $stage\
+          Copy-Item upstream\serve $stage\serve -Recurse
+          Copy-Item upstream\tools $stage\tools -Recurse
+          Copy-Item upstream\docs $stage\docs -Recurse
+          Copy-Item hy4f-1gpu-iq2-nvme-windows.json $stage\docs\hy4-flash\
+          Copy-Item RUN-windows-hy4f.txt $stage\
+          Copy-Item upstream\README.md $stage\README-upstream.md
+          Get-ChildItem $stage -Recurse | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-hy4f-windows-sm86
+          path: maya-hy4f-windows-sm86
+          retention-days: 30
+          if-no-files-found: error
