@@ -31,7 +31,12 @@ jobs:
         with:
           cuda: '13.3.0'
           method: 'network'
-          sub-packages: '["nvcc","cudart","cublas","thrust","cublas_dev","crt","nvvm","nvptxcompiler"]'
+          # "profiler-api" ships cuda_profiler_api.h (cudaProfilerStart/Stop,
+          # used by hy4f_main.cpp and glm_fast_path.cu) and "nvtx" ships
+          # nvtx3/nvToolsExt.h (same file). The trimmed install without them
+          # fails the build with C1083; the headers are standard toolkit
+          # headers, present in a full install.
+          sub-packages: '["nvcc","cudart","cublas","thrust","cublas_dev","crt","nvvm","nvptxcompiler","profiler-api","nvtx"]'
           use-github-cache: false
           use-prime-cache: false
 
