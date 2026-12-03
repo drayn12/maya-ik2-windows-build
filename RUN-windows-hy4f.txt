@@ -1,0 +1,91 @@
+Maya Hy4-Flash (abliterated) on Windows — run notes
+=================================================
+Build: maya-hy4f.exe, one RTX 3090 (sm_86), Windows port patch applied.
+Engine: alesha-pro/project-maya, hy4-flash branch.
+Model: Hy4-flash IQ2_XXS set (115 GB), abliterated at runtime via the
+refusal-directions file. Text only — no vision encoder in this build
+(the --mmproj line is in the config but the vision encoder binary was not
+built; if the server complains about vision, remove the --mmproj lines
+from the config and restart).
+
+What you need on the PC
+------------------------
+- RTX 3090 + driver 610.88 or newer (you have 610.88).
+- CUDA Toolkit 13.3 (you have it — the exe needs cublas64_13.dll from it).
+  If the exe says a DLL is missing, add this to PATH in the same window:
+    set PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin;%PATH%
+- Real Python 3.10+ (your ComfyUI clone Python works — the one at
+  C:\ComfyData\ComfyUI_2_cop\ComfyUI\.venv\Scripts\python.exe).
+  Do NOT install Maya deps into ComfyUI's own venv; the clone is fine.
+- G: with ~115 GB free for the model (you had 249.1 GB free).
+- Stop Strata (IQ3_S) and turn Ollama off first — Hy4 needs the whole
+  3090 and ~45 GB RAM by itself. Maya Inkling must be stopped too.
+
+1. Download the model (115 GB, IQ2 set)
+----------------------------------------
+From any folder, with the clone Python (hf is already installed there):
+
+  C:\ComfyData\ComfyUI_2_cop\ComfyUI\.venv\Scripts\python.exe -m huggingface_hub.cli.hf download alesha-pro/Hy4-flash-Uncensored-GGUF --exclude "Hy4-flash-Q3_K-*" --local-dir G:\hy4-models
+
+(If `hf download ...` works directly, use that — same thing.)
+Check afterwards that G:\hy4-models contains:
+  Hy4-flash-IQ2_XXS-00001-of-00002.gguf
+  Hy4-flash-IQ2_XXS-00002-of-00002.gguf
+  mmproj-Hy4-flash-bf16.gguf
+  Hy4-flash-refusal-directions.bin
+  routing-profile-1gpu.txt
+  tokenizer\  (a folder — if it is missing, say so before serving)
+
+2. Unzip the artifact
+----------------------
+Unzip maya-hy4f-windows-sm86 to E:\maya-hy4f (program folder).
+The Windows config is already inside at docs\hy4-flash\hy4f-1gpu-iq2-nvme-windows.json.
+
+3. Serve (local test first)
+---------------------------
+From E:\maya-hy4f:
+
+  C:\ComfyData\ComfyUI_2_cop\ComfyUI\.venv\Scripts\python.exe serve\server.py --engine maya --config docs\hy4-flash\hy4f-1gpu-iq2-nvme-windows.json --host 127.0.0.1 --port 18000
+
+First load takes a while (115 GB of weights + expert profiling).
+Test in another window:
+
+  curl http://127.0.0.1:18000/v1/models
+
+Expect model hy4-flash, loaded. Then a timed chat test, same as Inkling:
+
+  curl http://127.0.0.1:18000/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"hy4-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"Write a one-paragraph story about a robot learning to cook.\"}],\"max_tokens\":500}" -o hy4-test.json
+  (measure the seconds it takes; tok/s = usage.completion_tokens / seconds)
+
+Expected on one 3090, IQ2 + Engram on NVMe: roughly 54-68 tok/s decode.
+If it is much slower, or errors, paste the server window's last lines.
+
+4. OpenCode (only after the local test works)
+---------------------------------------------
+- Stop the server (Ctrl+C), allow port 18000 through Windows Firewall
+  (admin cmd):  netsh advfirewall firewall add rule name="maya-hy4f" dir=in action=allow protocol=TCP localport=18000
+  (If you already added a "maya-ik2" rule for port 18000, that one covers
+  this too — same port, do not add a second rule.)
+- Restart the server with --host 0.0.0.0 instead of 127.0.0.1.
+- The NUC container whitelist already allows 192.168.0.116:18000
+  (added for Inkling, same port — nothing to change there).
+- In OpenCode, the model is hy4-flash at http://192.168.0.116:18000/v1.
+  It needs its own provider/model entry in opencode.json — ask Bill for
+  the script, the same way Inkling was added. Do NOT point the existing
+  "maya" Inkling entry at it: Inkling and Hy4 cannot run at the same time
+  on one 3090, and they are different models on the same port.
+
+Notes
+-----
+- The Windows port patch replaces the Linux-only Engram disk reader
+  (Linux AIO + O_DIRECT) with the repo's own portable DirectFile reader
+  (Windows overlapped I/O). Reads are byte-identical; the Engram rows are
+  the same, just fetched through the Windows API. The ported reader was
+  unit-tested on Linux (window-straddling rows, short reads at end of
+  file, cache path) but this Windows build is the first real run.
+- If the build itself fails in GitHub Actions, paste the failing step's
+  log — the fix is in the workflow or the patch, not on your PC.
+- Stock Hy4 (no ablation): delete the HY4F_ABLATE line from the config
+  and restart. Weaker ablation: add "HY4F_ABLATE_SCALE": "0.5".
+- Q3_K (150 GB, better quality, 37-54 tok/s) needs 78 GB RAM even with
+  Engram on NVMe — it does NOT fit your 64 GB box. Do not download it.
