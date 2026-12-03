@@ -30,15 +30,15 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '13.3.0'
-          method: 'network'
-          # "profiler-api" ships cuda_profiler_api.h (cudaProfilerStart/Stop,
-          # used by hy4f_main.cpp and glm_fast_path.cu) and "nvtx" ships
-          # nvtx3/nvToolsExt.h (same file). The trimmed install without them
-          # fails the build with C1083; the headers are standard toolkit
-          # headers, present in a full install.
+          # method local = full offline installer (~3 GB). The network method's
+          # per-component download is flaky and dies with exit 3772776473
+          # (0xE0E00019) — that is what killed the previous run at this step,
+          # not a bad component name. Keep sub-packages (with profiler-api
+          # for cuda_profiler_api.h and nvtx for nvtx3) so only these install.
+          method: 'local'
           sub-packages: '["nvcc","cudart","cublas","thrust","cublas_dev","crt","nvvm","nvptxcompiler","profiler-api","nvtx"]'
           use-github-cache: false
-          use-prime-cache: false
+          use-local-cache: false
 
       - name: Set up MSVC x64
         uses: ilammy/msvc-dev-cmd@v1.13.0
