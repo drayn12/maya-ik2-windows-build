@@ -39,7 +39,7 @@ index 76f548b..4b36e52 100644
          d.split_experts(devs);
          d.sh.resize(d.S);
 diff --git a/src/hy4f/hy4f_dfly.inc b/src/hy4f/hy4f_dfly.inc
-index 9eb13de..61c393a 100644
+index 9eb13de..a24b717 100644
 --- a/src/hy4f/hy4f_dfly.inc
 +++ b/src/hy4f/hy4f_dfly.inc
 @@ -20,6 +20,7 @@
@@ -98,7 +98,7 @@ index 9eb13de..61c393a 100644
      df_tl.clear();
      for (const auto& it : v.items) df_tl.push_back((int) it.u);
      if ((int) df_tl.size() != df_nl) throw std::runtime_error("hy4f: DFly target layers / layer count");
-@@ -45,14 +76,155 @@ void load_dfly_meta() {
+@@ -45,14 +76,207 @@ void load_dfly_meta() {
          df_slot[df_tl[j]] = j;
      }
      const strata::GgufFile* ff = nullptr;
@@ -196,17 +196,67 @@ index 9eb13de..61c393a 100644
 +                 (long long) Hd * kvl, nope, (long long) Hl * vh, kvl);
 +}
 +
-+// up_full / up_cols store under the source tensor's name; the engine looks drafter weights up by the fork's
++// The stock drafter stores every projection as Q6_K; dec_mmvq only reads Q8_0 (the fork format's type), so
++// each stock projection is converted at load: dequantize Q6_K -> fp32 on the host, assemble the rows/columns
++// this shard needs, requantize to Q8_0.  (Rev3 converted only kv_b_proj; the other projections loaded as
++// Q6_K and dec_mmvq threw on the first one at graph capture.)
++void up_dfly_concat_q8(Shard& s, const std::string& out,
++                       const std::vector<std::tuple<std::string, int64_t, int64_t>>& pieces) {
++    int64_t ne0 = -1, rows = 0;
++    for (const auto& [n, r0, r1_] : pieces) {
++        const strata::GgufFile* f = nullptr;
++        const strata::TensorInfo* t = T(n, &f);
++        if (t->type != T_Q6_K) throw std::runtime_error("hy4f: DFly stock projection is not Q6_K (" + n + ")");
++        if (t->shape.size() != 2) throw std::runtime_error("hy4f: DFly stock projection is not 2D (" + n + ")");
++        if (ne0 < 0) ne0 = (int64_t) t->shape[0];
++        if ((int64_t) t->shape[0] != ne0)
++            throw std::runtime_error("hy4f: cannot concatenate " + n + " into " + out);
++        if (ne0 % 256)
++            throw std::runtime_error("hy4f: DFly stock projection width is not a multiple of 256 (" + n + ")");
++        const int64_t r1 = r1_ < 0 ? (int64_t) t->shape[1] : r1_;
++        if (r0 < 0 || r1 > (int64_t) t->shape[1] || r0 >= r1)
++            throw std::runtime_error("hy4f: bad row slice of " + n);
++        rows += r1 - r0;
++    }
++    std::vector<float> fp((size_t) rows * ne0);
++    const size_t rb = (size_t) (ne0 / 256) * 210;   // Q6_K row bytes
++    int64_t done = 0;
++    for (const auto& [n, r0, r1_] : pieces) {
++        const strata::GgufFile* f = nullptr;
++        const strata::TensorInfo* t = T(n, &f);
++        const int64_t r1 = r1_ < 0 ? (int64_t) t->shape[1] : r1_;
++        dfly_deq_q6_k(f->tensor_data(*t) + rb * (size_t) r0, (r1 - r0) * ne0, fp.data() + (size_t) done * ne0);
++        done += r1 - r0;
++    }
++    up_dfly_q8(s, out, fp.data(), rows, ne0);
++    std::fprintf(stderr, "hy4f: dfly: q8 convert: %s [%lld, %lld] (Q8_0, from Q6_K)\n",
++                 out.c_str(), (long long) rows, (long long) ne0);
++}
++void up_dfly_cols_q8(Shard& s, const std::string& out, const std::string& n, int64_t c0, int64_t c1) {
++    const strata::GgufFile* f = nullptr;
++    const strata::TensorInfo* t = T(n, &f);
++    if (t->type != T_Q6_K) throw std::runtime_error("hy4f: DFly stock projection is not Q6_K (" + n + ")");
++    if (t->shape.size() != 2) throw std::runtime_error("hy4f: DFly stock projection is not 2D (" + n + ")");
++    const int64_t ne0 = (int64_t) t->shape[0], ne1 = (int64_t) t->shape[1];
++    if (ne0 % 256)
++        throw std::runtime_error("hy4f: DFly stock projection width is not a multiple of 256 (" + n + ")");
++    if (c0 < 0 || c1 > ne0 || c0 >= c1) throw std::runtime_error("hy4f: bad column slice of " + n);
++    const int64_t cols = c1 - c0;
++    std::vector<float> fp((size_t) ne1 * cols), row((size_t) ne0);
++    const size_t rb = (size_t) (ne0 / 256) * 210;   // Q6_K row bytes
++    for (int64_t r = 0; r < ne1; ++r) {
++        dfly_deq_q6_k(f->tensor_data(*t) + rb * (size_t) r, ne0, row.data());
++        std::memcpy(fp.data() + (size_t) r * cols, row.data() + c0, (size_t) cols * sizeof(float));
++    }
++    up_dfly_q8(s, out, fp.data(), ne1, cols);
++    std::fprintf(stderr, "hy4f: dfly: q8 convert: %s [%lld, %lld] (Q8_0, from Q6_K)\n",
++                 out.c_str(), (long long) ne1, (long long) cols);
++}
++
++// up_full stores under the source tensor's name; the engine looks drafter weights up by the fork's
 +// dfly.* names, so move the entry to the fork name after loading (the stock file's names differ).
 +void up_as(Shard& s, const std::string& fork_name, const std::string& stock_name) {
 +    up_full(s, stock_name);
-+    auto it = s.w.find(stock_name);
-+    if (it == s.w.end()) throw std::runtime_error("hy4f: DFly rename: missing " + stock_name);
-+    s.w[fork_name] = std::move(it->second);
-+    s.w.erase(it);
-+}
-+void up_cols_as(Shard& s, const std::string& fork_name, const std::string& stock_name, int64_t c0, int64_t c1) {
-+    up_cols(s, stock_name, c0, c1);
 +    auto it = s.w.find(stock_name);
 +    if (it == s.w.end()) throw std::runtime_error("hy4f: DFly rename: missing " + stock_name);
 +    s.w[fork_name] = std::move(it->second);
@@ -219,7 +269,9 @@ index 9eb13de..61c393a 100644
      const int g = s.g, Hl = Hd / S, h0 = g * Hl;
 +    if (df_stock) {
 +        // The stock file names its tensors model.dfly_layers.{i}.* (globals model.dfly_layers.*); the engine
-+        // looks weights up by the fork's dfly.* names, so each tensor is loaded under its fork name.
++        // looks weights up by the fork's dfly.* names, so each tensor is loaded under its fork name.  The
++        // projections are Q6_K in the stock file and are converted to Q8_0 (dec_mmvq's type) as they load;
++        // the norms/sinks/gate are F32 and load as-is.
 +        for (int i = 0; i < df_nl; ++i) {
 +            const std::string P = "dfly." + std::to_string(i) + ".";
 +            const std::string SP = "model.dfly_layers." + std::to_string(i) + ".";
@@ -229,33 +281,33 @@ index 9eb13de..61c393a 100644
 +            up_as(s, P + "attn_kv_a_norm.weight", SP + "self_attn.kv_a_layernorm.weight");
 +            up_as(s, P + "post_attention_norm.weight", SP + "self_attn.post_proj_norm.weight");
 +            up_as(s, P + "attn_sinks.weight", SP + "self_attn.learnable_sink_param");
-+            up_concat(s, P + "xproj", {{SP + "self_attn.q_a_proj.weight", 0, -1},
-+                                       {SP + "self_attn.kv_a_proj_with_mqa.weight", 0, -1},
-+                                       {SP + "self_attn.linear_gate.weight", (int64_t) h0 * vh, (int64_t) (h0 + Hl) * vh}});
-+            up_concat(s, P + "qproj", {{SP + "self_attn.q_b_proj.weight", 0, -1}});
++            up_dfly_concat_q8(s, P + "xproj", {{SP + "self_attn.q_a_proj.weight", 0, -1},
++                                               {SP + "self_attn.kv_a_proj_with_mqa.weight", 0, -1},
++                                               {SP + "self_attn.linear_gate.weight", (int64_t) h0 * vh, (int64_t) (h0 + Hl) * vh}});
++            up_dfly_concat_q8(s, P + "qproj", {{SP + "self_attn.q_b_proj.weight", 0, -1}});
 +            up_dfly_kv_b(s, SP + "self_attn.kv_b_proj.weight", P + "attn_k_b.weight", P + "attn_v_b.weight", h0, Hl);
-+            up_cols_as(s, P + "attn_output.weight", SP + "self_attn.o_proj.weight", (int64_t) h0 * vh, (int64_t) (h0 + Hl) * vh);
++            up_dfly_cols_q8(s, P + "attn_output.weight", SP + "self_attn.o_proj.weight", (int64_t) h0 * vh, (int64_t) (h0 + Hl) * vh);
 +            const int64_t f0 = (int64_t) g * df_ff / S, f1 = (int64_t) (g + 1) * df_ff / S;
-+            up_concat(s, P + "dense_gu", {{SP + "mlp.gate_proj.weight", f0, f1}, {SP + "mlp.up_proj.weight", f0, f1}});
-+            up_cols_as(s, P + "ffn_down.weight", SP + "mlp.down_proj.weight", f0, f1);
++            up_dfly_concat_q8(s, P + "dense_gu", {{SP + "mlp.gate_proj.weight", f0, f1}, {SP + "mlp.up_proj.weight", f0, f1}});
++            up_dfly_cols_q8(s, P + "ffn_down.weight", SP + "mlp.down_proj.weight", f0, f1);
 +        }
 +        up_as(s, "dfly.fuse.enorm.weight", "model.dfly_layers.mtp_fusion.enorm.weight");
 +        up_as(s, "dfly.fuse.hnorm.weight", "model.dfly_layers.mtp_fusion.hnorm.weight");
 +        up_as(s, "dfly.fuse.gate.weight", "model.dfly_layers.mtp_fusion.gate");
-+        up_as(s, "dfly.fuse.eh_proj.weight", "model.dfly_layers.mtp_fusion.eh_proj.weight");
++        up_dfly_concat_q8(s, "dfly.fuse.eh_proj.weight", {{"model.dfly_layers.mtp_fusion.eh_proj.weight", 0, -1}});
 +        up_as(s, "dfly.corr.hidden_norm.weight", "model.dfly_layers.hidden_correction.hidden_norm.weight");
 +        up_as(s, "dfly.corr.embed_norm.weight", "model.dfly_layers.hidden_correction.embed_norm.weight");
-+        up_as(s, "dfly.corr.down.weight", "model.dfly_layers.hidden_correction.down_proj.weight");
++        up_dfly_concat_q8(s, "dfly.corr.down.weight", {{"model.dfly_layers.hidden_correction.down_proj.weight", 0, -1}});
 +        up_as(s, "dfly.final_norm.weight", "model.dfly_layers.final_norm.weight");
-+        up_concat(s, "dfly.corr.gu", {{"model.dfly_layers.hidden_correction.gate_proj.weight", 0, -1},
-+                                      {"model.dfly_layers.hidden_correction.up_proj.weight", 0, -1}});
++        up_dfly_concat_q8(s, "dfly.corr.gu", {{"model.dfly_layers.hidden_correction.gate_proj.weight", 0, -1},
++                                              {"model.dfly_layers.hidden_correction.up_proj.weight", 0, -1}});
 +        std::fprintf(stderr, "hy4f: dfly: drafter shard %d loaded (stock format)\n", s.g);
 +        return;
 +    }
      for (int i = 0; i < df_nl; ++i) {
          const std::string P = "dfly." + std::to_string(i) + ".";
          for (const char* n : {"attn_norm.weight", "ffn_norm.weight", "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
-@@ -73,6 +245,7 @@ void load_dfly_shard(Shard& s) {
+@@ -73,6 +297,7 @@ void load_dfly_shard(Shard& s) {
                            "dfly.final_norm.weight"})
          up_full(s, n);
      up_concat(s, "dfly.corr.gu", {{"dfly.corr.gate.weight", 0, -1}, {"dfly.corr.up.weight", 0, -1}});
@@ -263,7 +315,7 @@ index 9eb13de..61c393a 100644
  }
  
  void df_alloc(Shard& s, DFShard& f) {
-@@ -207,6 +380,7 @@ void df_block_ops(Shard& s, DShard& d, DFShard& f) {
+@@ -207,6 +432,7 @@ void df_block_ops(Shard& s, DShard& d, DFShard& f) {
  }
  
  void df_setup() {
@@ -271,7 +323,7 @@ index 9eb13de..61c393a 100644
      if (DT < DF_B) throw std::runtime_error("hy4f: the DFly drafter needs the -DHY4F_DT6 build (verify steps of 6 tokens)");
      HY_CK(cudaHostAlloc((void**) &hio_d, sizeof(IoT), cudaHostAllocPortable));
      HY_CK(cudaHostAlloc((void**) &hio_c, sizeof(IoT), cudaHostAllocPortable));
-@@ -218,11 +392,13 @@ void df_setup() {
+@@ -218,11 +444,13 @@ void df_setup() {
      df_logits = std::getenv("HY4F_DFLY_LOGITS") != nullptr;
      dfs.resize(sh.size());
      for (size_t i = 0; i < sh.size(); ++i) df_alloc(sh[i], dfs[i]);
@@ -285,7 +337,7 @@ index 9eb13de..61c393a 100644
      cudaGraph_t gr = nullptr;
      HY_CK(cudaStreamBeginCapture(s.st, cudaStreamCaptureModeThreadLocal));
      df_block_ops(s, d, f);
-@@ -236,6 +412,7 @@ void df_capture(Shard& s) {
+@@ -236,6 +464,7 @@ void df_capture(Shard& s) {
          HY_CK(cudaGraphInstantiate(&f.gk[k], gr, 0));
          HY_CK(cudaGraphDestroy(gr));
      }
