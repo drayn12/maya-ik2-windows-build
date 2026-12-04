@@ -1,19 +1,26 @@
 # Serve-mode DFly2 for maya-hy4f — notes
 
-Patch: `maya-hy4f-dfly2-serve.patch` (25,655 bytes, SHA-256
-`5fc64714e66ca4d028a475fe8fc8bb9774f2593bc8766378d09a63eed6195b24`)
+Patch: `maya-hy4f-dfly2-serve.patch` (36,408 bytes, SHA-256
+`9342667b140cd5cd6bba03a710109e85c3a954a4b03a5218bd970f1b69fa11e2`)
 — a unified diff against the `hy4-flash` branch of
 alesha-pro/project-maya. It adds serve-mode DFly2 speculative decoding to
 the hy4f engine (the engine `maya-hy4f.exe` was built from). MTP stays the
 default: with no DFly2 file given, serve behaviour is unchanged.
 
+Revision 3 (2026-12-04): the stock-format loader (see "Revision 3" below).
+The stock drafter file now LOADS: `load_dfly_meta()` accepts the stock
+`hy_v4_flash_dfly.*` keys as fallbacks, `load_dfly_shard()` accepts the
+stock `model.dfly_layers.*` tensors, and the fused Q6_K `kv_b_proj` is
+dequantized, split into K/V, and requantized to Q8_0. Revision 2's logging
+and null-checks are preserved. The first build's binary ran fine in MTP
+mode but exited silently at startup with `--dfly`; the diagnosis is in the
+"Why the first build died" section, and the fix is in "Revision 3".
+
 Revision 2 (2026-12-04): adds DFly2 load/init logging (see "Logging" below)
 and a null-check fix in the drafter metadata loader (see "Null-check fix" —
-a real bug, not logging). The first build's binary ran fine in MTP mode
-but exited silently at startup with `--dfly`; the diagnosis is in the
-"Why the first build died" section.
+a real bug, not logging).
 
-## What changed (7 files, +101 / −32 lines for the DFly2 port, plus logging)
+## What changed (7 files, +284 / −32 lines total; rev3 adds +170 / −16 in hy4f_dfly.inc)
 
 - `src/hy4f/hy4f_serve.cpp` — the serve loop gains a DFly2 draft path:
   drafter selection (DFly2 when its file was loaded, else MTP; a sampled
@@ -29,10 +36,11 @@ but exited silently at startup with `--dfly`; the diagnosis is in the
   line gains `dfly=` and `drafter=`, and the per-request stderr summary
   names the drafter. Logging: a `drafter select:` line at serve start
   and a `dfly priming verify` line pair per DFly2 request (see "Logging").
-- `src/hy4f/hy4f_dfly.inc` — logging only, plus the null-check fix (see
-  below): `load_dfly_meta` logs the parse and the parsed values,
-  `load_dfly_shard` logs per-shard load, `df_setup` logs the DT check,
-  `df_capture` logs the graph capture. No DFly2 logic changed.
+- `src/hy4f/hy4f_dfly.inc` — rev1/rev2: logging only, plus the null-check
+  fix (see below). Rev3: the stock-format loader — `load_dfly_meta`
+  accepts the stock keys, `load_dfly_shard` accepts the stock tensors,
+  and three new helpers convert the fused Q6_K `kv_b_proj` (see
+  "Revision 3"). No DFly2 decode logic changed.
 - `src/hy4f/hy4f.cu` — logging only: `Model::load` logs the drafter
   file open and the metadata parse result. No logic changed.
 - `src/hy4f/hy4f_serve.hpp` — `ServeOptions` gains `dfly_k` (−1 adaptive
@@ -80,21 +88,137 @@ reading the stock drafter file's own header:
   where the fork wants separate Q8_0 `attn_k_b` / `attn_v_b`, so a pure
   rename is not enough to make the stock file load — a real converter
   (or a loader that understands the stock format) is still needed. That
-  conversion is NOT in this patch.
+  conversion is what revision 3 does, in the loader (see "Revision 3").
 
 ## Null-check fix (a real bug fix, not logging)
 
 In `load_dfly_meta`, every `f.get("dfly.*")` is now null-checked before
-use, and a missing key throws a named error instead of segfaulting
-(e.g. `hy4f: DFly GGUF without dfly.layer_count (this file's keys are
-hy_v4_flash_dfly.* — not the fork's dfly.* format)`). This does NOT make
-the stock drafter load — it makes the failure loud and logged instead of
-silent. With this build, a mismatched drafter fails at startup with a
-`load failed:` line naming the missing key, which is the proof of the
-format mismatch. The fix is confined to `load_dfly_meta`; no DFly2
-logic changed.
+use, and a missing key throws a named error instead of segfaulting.
+Revision 3 keeps this: a file with neither format's keys fails at
+startup with a `load failed:` line naming the missing key. With the
+stock keys now accepted, that error only fires for a file that is
+neither format.
 
-## Logging (new in revision 2)
+## Revision 3: the stock-format loader (2026-12-04)
+
+`load_dfly_meta()` tries the fork keys first (`dfly.layer_count`); when
+they are absent it reads the stock keys instead and sets `df_stock`.
+`load_dfly_shard()` then takes the stock branch, which loads every
+tensor under the fork name the engine looks it up by. The fork path is
+untouched — a fork-format drafter loads exactly as before.
+
+### Metadata (stock keys, read from the real file)
+
+| Fork key | Stock key | Value in this file |
+| --- | --- | --- |
+| `dfly.layer_count` | `hy_v4_flash_dfly.block_count` | 5 |
+| `dfly.mask_token_id` | `hy_v4_flash_dfly.mask_token_id` | 120009 |
+| `dfly.block_size` | `hy_v4_flash_dfly.num_speculative_tokens` + 1 | 5 + 1 = 6 |
+| `dfly.target_layers` | `hy_v4_flash_dfly.target_index_layers` | [25, 29, 33, 37, 41] |
+| `dfly.0.ffn_gate.weight` shape[1] (ffn width) | `model.dfly_layers.0.mlp.gate_proj.weight` shape[1] | 9216 |
+
+The stock file has no `block_size` key; the block is the bonus token +
+the drafts, so `num_speculative_tokens` (5) + 1 = 6, checked against
+`DF_B`. The other stock metadata (head_count 32, kv_lora_rank 512,
+q_lora_rank 1024, embedding_length 3072) matches the target model's
+dims, which the loader already reads from the target — the drafter's
+dims are validated against them, not trusted on their own (see the
+`kv_b_proj` shape check below).
+
+### Tensors (stock name → fork name the engine looks up)
+
+Per layer `i` (`model.dfly_layers.{i}.*` → `dfly.{i}.*`):
+
+| Fork name | Stock name | Notes |
+| --- | --- | --- |
+| `attn_norm.weight` | `input_layernorm.weight` | F32 [3072] |
+| `ffn_norm.weight` | `post_attention_layernorm.weight` | F32 [3072] |
+| `attn_q_a_norm.weight` | `self_attn.q_a_layernorm.weight` | F32 [1024] |
+| `attn_kv_a_norm.weight` | `self_attn.kv_a_layernorm.weight` | F32 [512] |
+| `post_attention_norm.weight` | `self_attn.post_proj_norm.weight` | F32 [3072] |
+| `attn_sinks.weight` | `self_attn.learnable_sink_param` | F32 [32] |
+| `xproj` (concat) | `q_a_proj.weight` + `kv_a_proj_with_mqa.weight` + `linear_gate.weight` (this shard's head rows) | Q6_K, ne0 3072 |
+| `qproj` (concat) | `q_b_proj.weight` | Q6_K [1024, 8192] |
+| `attn_k_b.weight` | `kv_b_proj.weight` K half (see below) | Q8_0 [16384, 192] |
+| `attn_v_b.weight` | `kv_b_proj.weight` V half (see below) | Q8_0 [8192, 512], this shard's head rows |
+| `attn_output.weight` | `o_proj.weight` (this shard's head cols) | Q6_K [8192, 3072] |
+| `dense_gu` (concat) | `mlp.gate_proj.weight` + `mlp.up_proj.weight` (this shard's FFN cols) | Q6_K |
+| `ffn_down.weight` | `mlp.down_proj.weight` (this shard's FFN cols) | Q6_K [9216, 3072] |
+
+Globals (`model.dfly_layers.*` → `dfly.*`):
+
+| Fork name | Stock name |
+| --- | --- |
+| `fuse.enorm.weight` | `mtp_fusion.enorm.weight` |
+| `fuse.hnorm.weight` | `mtp_fusion.hnorm.weight` |
+| `fuse.gate.weight` | `mtp_fusion.gate` |
+| `fuse.eh_proj.weight` | `mtp_fusion.eh_proj.weight` |
+| `corr.hidden_norm.weight` | `hidden_correction.hidden_norm.weight` |
+| `corr.embed_norm.weight` | `hidden_correction.embed_norm.weight` |
+| `corr.down.weight` | `hidden_correction.down_proj.weight` |
+| `final_norm.weight` | `final_norm.weight` |
+| `corr.gu` (concat) | `hidden_correction.gate_proj.weight` + `hidden_correction.up_proj.weight` |
+
+Not used by the engine (left unloaded): `confidence_head.proj.weight`
+and `.bias` (the stock file's confidence head; the fork has no use for
+it).
+
+### The `kv_b_proj` split (the only real conversion)
+
+The stock `kv_b_proj.weight` is one Q6_K tensor `[512, 14336]` (GGUF
+order: ne0 = 512 = `kvl`, ne1 = 14336 = `Hd * (nope + v)`). Per head
+(32 heads), the rows are the `nope` (192) K rows then the `v` (256) V
+rows. The engine wants two Q8_0 tensors in different layouts:
+
+- `attn_k_b`: Q8_0 `[Hd*kvl, nope]` = [16384, 192] — **per-head
+  transposed**: row `(h, j)` is head `h`'s latent `j` over the `nope`
+  K dims. This is the layout `kd_absorb` reads (`qabs[t][h][j] =
+  k_b[h*kvl + j] . q_nope[t][h]`), and the same layout mainline's
+  `dfly2_port.py` uses (`kvb[:, :nope].transpose(0, 2, 1)`).
+- `attn_v_b`: Q8_0 `[Hd*v, kvl]` = [8192, 512] — row `(h, v)` over
+  the `kvl` latent dims, the layout `kd_vb_gate` reads. Same
+  orientation as the stock V half (no transpose).
+
+`up_dfly_kv_b()` does it: it checks the tensor is Q6_K and its shape
+is `[kvl, Hd*(nope+v)]` against the target model's dims (a mismatch
+throws a named error instead of silently producing garbage),
+dequantizes Q6_K → fp32 on the host (`dfly_deq_q6_k`, transliterated
+from mainline's `deq_q6_k`), splits the K/V halves, transposes K per
+head, and requantizes each half to Q8_0 with ggml's own
+`ggml_quantize_chunk` (the same call `up_draft_head` uses). `attn_k_b`
+is uploaded whole; `attn_v_b` is uploaded for this shard's heads only,
+matching the fork's `up_rows` slice.
+
+### Verification done here (no GPU, no CUDA in the sandbox)
+
+- **The stock file was read, not assumed.** Its metadata keys, all 87
+  tensor names/shapes/types, and the `kv_b_proj` layout were dumped
+  from the downloaded file (677 MB, SHA-256
+  `d171d5c75b9da5aa90ff0e46824480310745e83f1813649c1fc719f039117c75`).
+  `nope`/`v` were derived from the file itself (`linear_gate` rows /
+  heads = 256, `kv_b_proj` rows / heads − `v` = 192), and cross-checked
+  against mainline's `dfly2_port.py` (`Shape`) and the fork's kernels
+  (`kd_absorb`, `kd_vb_gate`).
+- **The Q6_K dequantizer is bit-exact.** The C++ `dfly_deq_q6_k` was
+  compiled standalone and compared against the NumPy reference on the
+  real `kv_b_proj` layer 0: **0 mismatches out of 7,340,032 values**.
+- **The whole stock load was simulated.** The new `load_dfly_meta` +
+  `load_dfly_shard` were extracted verbatim and run against the real
+  file with stubs (no CUDA): metadata parses as
+  `layers=5 mask=120009 ff=9216 stock=1 target=[25,29,33,37,41]`, all
+  **74** device weights land under fork names with the right types and
+  shapes (5 layers × 13 + 9 globals), no stock-named weight leaks, and
+  the converted `k_b`/`v_b` are 3,342,336 / 4,456,448 bytes as
+  expected. The Q8_0 roundtrip error on the converted halves is ≤0.4%
+  relative (the Q8_0 quantization noise itself).
+- **The patch applies cleanly** to a fresh `hy4-flash` checkout
+  (`git apply --check`), and the new code compiles clean in isolation
+  with stubs (g++, `-Wall -Wextra -Wformat`).
+- **Not verified here:** the real build (the GitHub Actions run is the
+  first compile), and any runtime behaviour — the drafter loading,
+  drafting, and acceptance can only be proven on Seng's machine.
+
+## Logging (new in revision 2, kept in revision 3)
 
 All lines go to stderr with the `hy4f: dfly:` prefix (the same log file
 `maya-hy4f.log` you already send). In load order:
@@ -103,10 +227,11 @@ All lines go to stderr with the `hy4f: dfly:` prefix (the same log file
 | --- | --- |
 | `hy4f: dfly: opening drafter file <path>` | the `--dfly` path reached the engine |
 | `hy4f: dfly: parsing drafter metadata` | the file opened; metadata parse started |
-| `hy4f: dfly: meta keys ok: layers=N mask=M block=B` | the `dfly.*` keys exist and were read |
-| `hy4f: dfly: meta ok: layers=N mask=M ffn_width=W target_layers=[...]` | the whole metadata block parsed, incl. target layers |
+| `hy4f: dfly: meta keys ok: layers=N mask=M block=B format=F` | the keys were read; `F` is `stock` or `fork` |
+| `hy4f: dfly: meta ok: layers=N mask=M ffn_width=W target_layers=[...] format=F` | the whole metadata block parsed, incl. target layers |
 | `hy4f: dfly: drafter file parsed (layers=N)` | `load_dfly_meta` returned |
-| `hy4f: dfly: loading drafter shard 0 (layers=N)` / `... shard 0 loaded` | the drafter weights went to the GPU |
+| `hy4f: dfly: loading drafter shard 0 (layers=N)` / `... shard 0 loaded (stock format)` | the drafter weights went to the GPU |
+| `hy4f: dfly: kv_b split: k_b [16384, 192] v_b [8192, 512] (Q8_0, from Q6_K)` | (stock only, once per layer) the fused `kv_b_proj` was split and requantized |
 | `hy4f: dfly: df_setup: DT=6 DF_B=6 (DT must be >= DF_B)` | the binary is the DT=6 build (DT=4 would throw here) |
 | `hy4f: dfly: df_setup done (shards=N df_logits=0/1)` | the DFly2 per-shard state is allocated; `df_logits=1` means `HY4F_DFLY_LOGITS` was seen |
 | `hy4f: dfly: capturing drafter graphs (shard 0)` / `... graphs captured (shard 0)` | the DFly2 CUDA graphs were captured |
@@ -114,12 +239,16 @@ All lines go to stderr with the `hy4f: dfly:` prefix (the same log file
 | `hy4f: serve: dfly priming verify at N` / `... priming verify ok` | the pre-request priming verify ran (once per DFly2 request) |
 
 Reading the next run: the LAST `hy4f: dfly:` line in the log is where it
-stopped. If it stops before `meta keys ok`, the drafter's metadata keys
-don't match (the format mismatch above) — with the null-check fix you
-will also see a `load failed:` line naming the missing key. If it stops
-after `df_setup done` but before `drafter select`, the failure is in
-the graph capture or serve setup. If `drafter select` shows
-`has_dfly=0`, the drafter loaded but never became usable.
+stopped. On a successful stock load you should see, in order: `meta
+keys ok: ... format=stock`, `meta ok: ... format=stock`, `drafter file
+parsed (layers=5)`, five `kv_b split:` lines (one per layer), then
+`drafter shard 0 loaded (stock format)`, then `df_setup done`, the
+graphs, and `drafter select: has_dfly=1 dfly=1`. If it stops before
+`meta keys ok`, the file is neither format — you will also see a `load
+failed:` line naming the missing key. If it stops after `df_setup done`
+but before `drafter select`, the failure is in the graph capture or
+serve setup. If `drafter select` shows `has_dfly=0`, the drafter
+loaded but never became usable.
 
 ## How to build it (GitHub Actions, same pattern as before)
 
@@ -155,13 +284,17 @@ fallback until the new one is proven.
 
 1. **The drafter file.** `Hy4-Flash-Maya-XS-drafter.dfly2` (~0.7 GB),
    listed on the peasantsmith/Hy4-Flash-Maya-GGUF model card. Put it
-   with the other model files, e.g. `D:\hy4-models\`.
-2. **Config edits** (in `E:\maya-hy4f\docs\hy4-flash\hy4f-1gpu-iq2-nvme-windows.json`):
+   with the other model files, e.g. `D:\hy4-models\`. (You already
+   have it there — 677 MB, confirmed complete.)
+2. **Config edits** (in `E:\maya-h4f-dfy\docs\hy4-flash\hy4f-1gpu-iq2-nvme-windows-dfly.json`):
    - `"exe": "maya-hy4f-dfly.exe"` (the config names the binary; the
      launcher bat needs no change).
    - Add to `"args"`: `"--dfly", "D:\\hy4-models\\Hy4-Flash-Maya-XS-drafter.dfly2"`
      (and optionally `"--dfly-k", "auto"` — the default is already auto).
    - Add to `"env"`: `"HY4F_DFLY_LOGITS": "1"`.
+   - The DFly2 version of the config is saved as
+     `hy4f-1gpu-iq2-nvme-windows-dfly-with-dfly.json` (the on-disk one
+     is currently the MTP-only test version).
 3. **Why the env var is not optional for you.** Your config's sampling
    temperature is 0.9, so requests are sampled. DFly2 drafts need their
    own logits for exact speculative sampling, and the engine only keeps
@@ -177,17 +310,16 @@ fallback until the new one is proven.
 ## How to test it
 
 1. Stop Strata / Ollama / Inkling as usual, start the server with the
-   edited config, and watch the `hy4f: dfly:` lines in the log (see
+   DFly2 config, and watch the `hy4f: dfly:` lines in the log (see
    "Logging" above for what each one proves). The last one is where it
-   stopped. With the stock drafter you should now see a `load failed:`
-   line naming the missing `dfly.*` key instead of a silent exit — that
-   is the expected result until the drafter is converted to the fork's
-   format (see "Why the first build died").
-2. If the drafter ever loads (converted format), check the log's INFO
-   line: `INFO ... dfly=1 drafter=dfly2 spec_k=auto`
-   (`dfly=0 drafter=mtp` means the DFly2 file was not loaded — check
-   the `--dfly` path; `drafter=none` means `--spec-k 0` or
-   `--dfly-k 0` turned drafting off.)
+   stopped. You should now see `format=stock`, five `kv_b split:`
+   lines, and `drafter shard 0 loaded (stock format)` — the stock
+   drafter loading, which is what rev3 is for.
+2. If the drafter loads, check the log's INFO line: `INFO ...
+   dfly=1 drafter=dfly2 spec_k=auto` (`dfly=0 drafter=mtp` means the
+   DFly2 file was not loaded — check the `--dfly` path;
+   `drafter=none` means `--spec-k 0` or `--dfly-k 0` turned drafting
+   off.)
 3. Run a normal agent request and watch the per-request stderr summary:
    `... drafts X of Y kept (DFly2, k N at the end), ...`
    The `DFly2` in brackets is the proof DFly2 is drafting; `X of Y`
@@ -207,32 +339,42 @@ fallback until the new one is proven.
 - **This patch has not been built or run anywhere.** There is no GPU
   and no CUDA toolchain in the sandbox where it was written, so it
   could not be compiled, let alone tested on a live server. The
-  first GitHub Actions build is the real compile check. The new log
-  lines were syntax-checked in isolation with stubs (g++ -Wall
-  -Wextra, clean) and the patch applies cleanly to a fresh
-  `hy4-flash` checkout — but a compile error or a runtime fault in
-  the new path is still possible. Treat the first build as a trial.
-- **The stock drafter still will not load.** The null-check fix only
-  makes the failure loud; the format conversion (rename the metadata
-  keys and tensors, split `kv_b_proj`, requantize Q6_K to Q8_0) is a
-  separate job and is NOT in this patch.
+  first GitHub Actions build is the real compile check. The loader was
+  verified in isolation against the real file (see "Revision 3"), and
+  the new code compiles clean with stubs — but a compile error or a
+  runtime fault in the new path is still possible. Treat the first
+  build as a trial.
+- **No outside review this round.** The DeepSeek advisor was
+  unavailable for rev3 (ADVISOR_UNAVAILABLE: the local wrapper is up
+  but the token was not available in this session, and the task
+  forbids asking for one). Rev1 was reviewed by DeepSeek with no
+  correctness bugs found; rev2 added logging + null-checks only; rev3
+  adds the stock loader, which was instead verified in isolation
+  against the real file (bit-exact dequantizer, full stub load test —
+  see "Revision 3"). An outside review of the rev3 loader is still
+  worth doing when the advisor is back, before treating the build as
+  settled.
+- **DFly2 acceptance on your abliterated weights is unproven.** The
+  stock drafter file was trained against stock Hy4 weights; whether
+  it drafts well for the abliterated set is unknown until measured.
+  The acceptance rate in the log line is the verdict. A bad
+  acceptance does not mean the loader is broken — it means the
+  drafter does not predict your weights well.
+- **No speed gain is claimed.** This patch makes the stock drafter
+  load. Whether DFly2 is faster than MTP on your box depends on the
+  acceptance rate and the wider verify steps, and the ~12 tok/s
+  RAM-bandwidth ceiling still applies to the target model itself.
+  Measure decode tok/s on the same task before concluding.
 - **The priming verify is derived, not observed.** The fork's own
   `hy4f.hpp` documents `dfly()` as "After prefill, verify the
   prompt's last token alone (row 0) first", and the driver enforces
   the same thing with `--verify-tail 1`; the patch does the
   equivalent in serve mode. If the first DFly2 draft after a prompt
   misbehaves, this is the first place to look.
-- **DFly2 acceptance on your abliterated weights is unproven.** The
-  stock drafter file was trained against stock Hy4 weights; whether
-  it drafts well for the abliterated set is unknown until measured.
-  The acceptance rate in the log line is the verdict.
-- **The drafter filename was not re-checked here** (the model-card
-  page rate-limited the fetch); confirm the exact name on the
-  peasantsmith/Hy4-Flash-Maya-GGUF card before downloading.
 - The patch was written against the `hy4-flash` branch as fetched
   2026-12-04. If the branch moves, `git apply` will say so; the
-  hunks are small and localised to the serve loop, so a rebase
-  should be straightforward.
+  hunks are small and localised to the serve loop and the DFly2
+  loader, so a rebase should be straightforward.
 - No change to the serve protocol: DONE/STAT line formats and field
   order are untouched, and `speculation_modes()` in server.py only
   gains a key it previously ignored.
