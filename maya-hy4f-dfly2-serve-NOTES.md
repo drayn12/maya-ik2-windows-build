@@ -1,7 +1,7 @@
 # Serve-mode DFly2 for maya-hy4f — notes
 
-Patch: `maya-hy4f-dfly2-serve.patch` (36,408 bytes, SHA-256
-`9342667b140cd5cd6bba03a710109e85c3a954a4b03a5218bd970f1b69fa11e2`)
+Patch: `maya-hy4f-dfly2-serve.patch` (36,373 bytes, SHA-256
+`397574a6153d04ba5b2fca684f725f61e960e9d9331d736b868238b87c9031f7`)
 — a unified diff against the `hy4-flash` branch of
 alesha-pro/project-maya. It adds serve-mode DFly2 speculative decoding to
 the hy4f engine (the engine `maya-hy4f.exe` was built from). MTP stays the
@@ -15,6 +15,22 @@ dequantized, split into K/V, and requantized to Q8_0. Revision 2's logging
 and null-checks are preserved. The first build's binary ran fine in MTP
 mode but exited silently at startup with `--dfly`; the diagnosis is in the
 "Why the first build died" section, and the fix is in "Revision 3".
+
+**Build history:** the first rev3 build (run 47270664648, 2026-12-04)
+FAILED at the compile step — MSVC error C2597 ("a nonstatic member
+reference must be relative to a specific object") on the five new loader
+helpers in `hy4f_dfly.inc`. Cause: the helpers were declared `static`,
+but the `.inc` is included *inside* the `Model` class, so `walloc`,
+`T`, `up_full`/`up_cols`, and `kvl`/`Hd`/`nope`/`vh` are non-static
+members that a static function cannot touch. The fix (this patch) drops
+`static` from all five helpers (`dfly_deq_q6_k`, `up_dfly_q8`,
+`up_dfly_kv_b`, `up_as`, `up_cols_as`), matching the file's existing
+functions. The free-function stub test did not catch this — it compiles
+the helpers as free functions, where `static` is harmless — so a second,
+class-context stub test was added that wraps the extracted code inside a
+class with the same non-static members; it reproduces the MSVC error
+with the old code and compiles clean with the fix. Patch SHA updated
+above (36,373 bytes; the previous rev3 patch was 36,408 bytes).
 
 Revision 2 (2026-12-04): adds DFly2 load/init logging (see "Logging" below)
 and a null-check fix in the drafter metadata loader (see "Null-check fix" —
@@ -214,6 +230,13 @@ matching the fork's `up_rows` slice.
 - **The patch applies cleanly** to a fresh `hy4-flash` checkout
   (`git apply --check`), and the new code compiles clean in isolation
   with stubs (g++, `-Wall -Wextra -Wformat`).
+- **The helpers compile in the real class context.** The first rev3
+  build failed on MSVC C2597 because the helpers were `static` while
+  the `.inc` is included inside the `Model` class. A class-context
+  stub test (the extracted code wrapped in a class with the same
+  non-static members) reproduces that error with the old code and
+  compiles clean with the fix. The free-function stub test alone
+  does not catch this class of error.
 - **Not verified here:** the real build (the GitHub Actions run is the
   first compile), and any runtime behaviour — the drafter loading,
   drafting, and acceptance can only be proven on Seng's machine.
