@@ -1,9 +1,12 @@
-name: build-maya-hy4f-windows
+name: build-maya-hy4f-dfly-windows
 
 # Windows (MSVC + CUDA 13.3) build of alesha-pro/project-maya, hy4-flash branch,
-# with the Windows port patch (maya-hy4f-windows.patch) applied.
-# Produces maya-hy4f.exe for one RTX 3090 (sm_86) + the serve/ scripts and
-# Hy4 configs. Text/vision encoder is NOT built (no llama.cpp vision build);
+# with the Windows port patch (maya-hy4f-windows.patch) AND the DFly2
+# serve-mode port patch (maya-hy4f-dfly2-serve.patch) applied.
+# Produces maya-hy4f-dfly.exe (DT=6 build target — DFly2 needs verify steps
+# of 6 tokens; the production maya-hy4f.exe is DT=4 and throws on a DFly2
+# load) for one RTX 3090 (sm_86) + the serve/ scripts and Hy4 configs.
+# Text/vision encoder is NOT built (no llama.cpp vision build);
 # the IQ2-NVMe config runs text-only.
 #
 # Trigger: push this file, or Run workflow by hand.
@@ -64,30 +67,35 @@ jobs:
       - name: Apply Windows port patch
         run: git -C upstream apply ../maya-hy4f-windows.patch
 
+      - name: Apply DFly2 serve-mode patch
+        run: git -C upstream apply ../maya-hy4f-dfly2-serve.patch
+
       - name: Configure (CUDA, sm_86, portable/static MSVC runtime, no tests)
         run: cmake -S upstream -B upstream/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_PORTABLE=ON -DSTRATA_BUILD_TESTS=OFF
 
-      - name: Build maya-hy4f
-        run: cmake --build upstream/build -j 4 --target maya-hy4f
+      - name: Build maya-hy4f-dfly
+        run: cmake --build upstream/build -j 4 --target maya-hy4f-dfly
 
       - name: Package artifact
         shell: pwsh
         run: |
-          $stage = "maya-hy4f-windows-sm86"
+          $stage = "maya-hy4f-dfly-windows-sm86"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item upstream\build\maya-hy4f.exe $stage\
+          Copy-Item upstream\build\maya-hy4f-dfly.exe $stage\
           Copy-Item upstream\serve $stage\serve -Recurse
           Copy-Item upstream\tools $stage\tools -Recurse
           Copy-Item upstream\docs $stage\docs -Recurse
           Copy-Item hy4f-1gpu-iq2-nvme-windows.json $stage\docs\hy4-flash\
           Copy-Item RUN-windows-hy4f.txt $stage\
+          Copy-Item maya-hy4f-dfly2-serve.patch $stage\
+          Copy-Item maya-hy4f-dfly2-serve-NOTES.md $stage\
           Copy-Item upstream\README.md $stage\README-upstream.md
           Get-ChildItem $stage -Recurse | Select-Object FullName, Length | Format-Table -AutoSize
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: maya-hy4f-windows-sm86
-          path: maya-hy4f-windows-sm86
+          name: maya-hy4f-dfly-windows-sm86
+          path: maya-hy4f-dfly-windows-sm86
           retention-days: 30
           if-no-files-found: error
