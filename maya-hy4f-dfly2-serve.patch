@@ -1,0 +1,298 @@
+--- a/src/hy4f/hy4f_serve.cpp
++++ b/src/hy4f/hy4f_serve.cpp
+@@ -502,11 +502,12 @@
+     }
+ };
+ 
+-// The draft count k (1..3) from the last steps: for the last draft offered, how often it was kept when every draft
++// The draft count k (1..kmax) from the last steps: for the last draft offered, how often it was kept when every draft
+ // before it was (rate(k - 1)); up when mostly kept, down when rarely.  The cost: a verify of 4 rows is little more than
+ // one of 3 on this engine, so a kept draft pays at moderate rates.
+ struct KCtl {
+     int k = 2;
++    int kmax = 3;   // (the drafter's widest block: 3 for MTP, 5 for DFly2)
+     std::deque<std::pair<int, int>> h;   // (drafts offered, kept) per step
+     double rate(int j, int& n) const {   // P(draft j kept | drafts 0..j-1 kept, j offered)
+         int seen = 0, kept = 0;
+@@ -522,8 +523,8 @@
+         const double r = rate(k - 1, n);
+         if (n < 8) return;
+         const int was = k;
+-        if (k < 3 && r >= 0.7) ++k;
+-        else if (k == 3 && r < 0.45) --k;
++        if (k < kmax && r >= 0.7) ++k;
++        else if (k > 2 && r < 0.45) --k;
+         else if (k == 2 && r < 0.3) --k;
+         if (k != was) h.clear();
+     }
+@@ -535,6 +536,10 @@
+     const int V = m.vocab();
+     const long long C = m.max_context();
+     const int CH = std::max(1, so.chunk);
++    // The drafter: DFly2 when its file was given (--dfly), else the MTP layer.  A DFly2 load drops the MTP layer (VRAM)
++    // unless HY4F_KEEP_MTP; when both are there, a request uses DFly2 unless it needs DFly2 logits it does not have
++    // (a sampled request without HY4F_DFLY_LOGITS: see below), and then MTP.  --spec-k 0 turns both off.
++    const bool dfly = m.has_dfly() && so.spec != 0 && so.dfly_k != 0;
+     const bool mtp = m.has_mtp() && so.spec != 0;
+     std::string err;
+     {   // the prefill arena for --chunk tokens, set up before READY (a card too full for it fails here, not mid-request)
+@@ -576,9 +581,16 @@
+                      now_ms() - started, ok ? "ready" : "on-demand");
+         if (!ok) std::fprintf(stderr, "maya hy4f serve: host prefix prealloc failed (%s)\n", err.c_str());
+     }
++    // The configured draft width (a request may still draft less, or not at all: a sampled DFly2 request without
++    // HY4F_DFLY_LOGITS, or a request's own spec key).  For DFly2 the width knob is --dfly-k, with --spec-k as its
++    // cap when --dfly-k is auto; for MTP it is --spec-k alone.
++    const std::string spec_k =
++        dfly ? (so.dfly_k > 0 ? std::to_string(std::min(so.dfly_k, 5))
++                              : so.spec > 0 ? std::to_string(std::min(so.spec, 5)) : "auto")
++             : mtp ? (so.spec > 0 ? std::to_string(std::min(so.spec, 3)) : "auto") : "0";
+     std::printf("INFO engine=hy4f engine_kind=hy4f model=%s ctx=%lld kv=q8 logit_bias=1 prefill_chunk=%d mtp=%d "
+-                "spec_k=%s\n", so.model_name.c_str(), C, CH, mtp ? 1 : 0,
+-                !mtp ? "0" : so.spec < 0 ? "auto" : std::to_string(std::min(so.spec, 3)).c_str());
++                "dfly=%d drafter=%s spec_k=%s\n", so.model_name.c_str(), C, CH, mtp ? 1 : 0, dfly ? 1 : 0,
++                dfly ? "dfly2" : mtp ? "mtp" : "none", spec_k.c_str());
+     if (m.has_vision())   // (serve/hy4_vision.py's Geometry.from_info; the mmproj's limits, hy4f_vision.hpp)
+         std::printf("INFO vision=hy4 image_token=120120 image_start=120118 image_end=120119 vision_patch=16 "
+                     "vision_merge=2 vision_min_pixels=4096 vision_max_pixels=4194304\n");
+@@ -608,7 +620,7 @@
+     size_t saved_prompt = 0;
+     bool prefix_mark = std::getenv("HY4F_PREFIX_CHECKPOINT") != nullptr;
+     std::string line;
+-    std::vector<float> lgT((size_t) 4 * V);   // verify's rows (sampling, penalties, a bias)
++    std::vector<float> lgT((size_t) 6 * V);   // verify's rows (sampling, penalties, a bias): up to 6 (the bonus + 5 drafts)
+     struct Held {
+         long long start, n;
+         uint64_t hash;
+@@ -864,6 +876,15 @@
+             std::fflush(stdout);
+             continue;
+         }
++        // DFly2 drafts read the last verify's row 0 (the prompt's last token: its final hidden state and its top-k
++        // cells at the drafter's target layers).  Prefill leaves no such row, so verify the prompt's last token alone
++        // first (hy4f.hpp's dfly(): "After prefill, verify the prompt's last token alone (row 0) first").  One token,
++        // before mark(): the mark then holds the state the drafts read.
++        if (dfly && r.max_new > 0) {
++            int32_t pam = 0;
++            if (!m.verify(r.ids.data() + (n - 1), 1, (int64_t) (n - 1), nullptr, &pam, err))
++                fatal("dfly prime at " + std::to_string(n - 1) + ": " + err, 0, n);
++        }
+         if (mark_ok && !full_hit && !m.mark(err, boundary(from) && boundary(n), cold_aligned && boundary(n))) {   // (the rings at the prompt's end: the next turn may go back here)
+             std::fprintf(stderr, "maya hy4f serve: no copy of the rings (%s) - a turn that departs from the answer "
+                                  "reads its prompt again\n", err.c_str());
+@@ -878,11 +899,22 @@
+         const char* finish = "length";
+         bool in_think = r.think_budget > 0 && r.think_end >= 0;
+         long long d_acc = 0, d_off = 0;
++        // The request's drafter: DFly2 drafts need their own logits for exact speculative sampling (temperature > 0),
++        // which the engine only keeps when HY4F_DFLY_LOGITS was set at load; without them a sampled request runs
++        // without drafting rather than with a biased one (or on MTP, when it was kept).  Greedy requests need no
++        // drafter logits.
++        const bool ssamp = r.temperature > 0.0f;
++        const bool dfly_logits = std::getenv("HY4F_DFLY_LOGITS") != nullptr;
++        const bool dfly_req = dfly && (!ssamp || dfly_logits);
++        const bool mtp_req = mtp && !dfly_req;
++        const char* drafter = dfly_req ? "DFly2" : mtp_req ? "MTP" : "none";
+         KCtl kc;
+-        if (so.spec > 0) kc.k = std::min(so.spec, 3);
+-        const bool adapt = so.spec < 0 && r.spec < 0;
+-        if (r.spec >= 0) kc.k = std::min(std::max(r.spec - 1, 0), 3);
+-        const bool spec = mtp && kc.k > 0;
++        kc.kmax = dfly_req ? 5 : 3;
++        const int fixed_k = dfly_req ? (so.dfly_k > 0 ? so.dfly_k : so.spec) : so.spec;
++        if (fixed_k > 0) kc.k = std::min(fixed_k, kc.kmax);
++        const bool adapt = fixed_k < 0 && r.spec < 0;
++        if (r.spec >= 0) kc.k = std::min(std::max(r.spec - 1, 0), kc.kmax);
++        const bool spec = (dfly_req || mtp_req) && kc.k > 0;
+         auto stat_line = [&]() {
+             const double ms = now_ms() - t1;
+             std::printf("STAT tok_s=%.2f ms_tok=%.2f", ms > 0 ? 1000.0 * (double) produced / ms : 0.0,
+@@ -897,7 +929,7 @@
+         // the token for a row: drawn from the target (greedy without a bias / penalty: the verify's argmax), then the
+         // thinking budget or WRAP closing an open reasoning block
+         const bool sparse_sample = std::getenv("HY4F_SPARSE_SAMPLE") && r.temperature > 0.f && r.top_k > 0 && r.top_k <= 256;
+-        Sampler::Sparse sp, sq[4], sr;
++        Sampler::Sparse sp, sq[6], sr;   // (one draft distribution per draft: 1 for MTP, up to 5 for DFly2)
+         m.set_greedy_draft_head(r.temperature <= 0.0f);
+         const bool ranked=m.set_ranked_output(sparse_sample && r.top_k<=64 && r.bias.empty() &&
+             !(r.pen_n && (r.pen_repeat!=1.f || r.pen_freq!=0.f || r.pen_present!=0.f)));
+@@ -915,7 +947,7 @@
+             return t;
+         };
+         // one token out: false when the answer ends with it (an end token, max_new)
+-        PromptLookup lookup(r.ids, spec && !rows);
++        PromptLookup lookup(r.ids, spec && !rows && mtp_req);   // (DFly2's block is full: no suffix borrowing)
+         JacobiProbe jacobi(spec && !rows);
+         bool borrowed = false;
+         auto emit = [&](int t) -> bool {
+@@ -937,21 +969,50 @@
+         int tok = pick(lg.data(), amx0);   // the next token: drawn, not yet in the cache
+         bool more = !in.stop.load() && emit(tok);
+         if (in.stop.load()) finish = "cancel";
+-        int32_t dr[4] = {0, 0, 0, 0}, am[4];
++        int32_t dr[6] = {0, 0, 0, 0, 0, 0}, am[6];   // (up to 5 drafts: the bonus + 5)
+         // drafts d0 (the MTP over the kept rows, or after the prompt its last state) and d1.. chained
+         // sampling: drafts drawn from the MTP's own (warped) distribution q_i, kept with probability min(1, p/q) and on a
+         // rejection the token drawn from max(0, p - q) (speculative sampling: the output is distributed exactly as the
+         // target's; the acceptance is 1 - TV(p, q) instead of p(d) for an argmax draft)
+-        const bool ssamp = r.temperature > 0.0f;
+         Req rq = r;   // the drafts' warp: the MTP distribution at a lower temperature (any q keeps the output exact)
+         if (const char* e = std::getenv("HY4F_DRAFT_TEMP_SCALE")) rq.temperature = r.temperature * (float) std::atof(e);
+         (void) 0;   // (default: the same temperature - measured best: 0.6 and 0.8 accepted less)
+         std::vector<float> mlg(ssamp ? (size_t) V : 0);
+-        std::vector<std::vector<float>> Q(ssamp ? 4 : 0);
+-        DraftWidth width(adapt && spec && !rows);
++        // (the DFly2 drafts' logits: one row per draft, up to 5; only for sampled requests with HY4F_DFLY_LOGITS)
++        std::vector<float> dlg(dfly_req && ssamp && dfly_logits ? (size_t) 5 * V : 0);
++        std::vector<std::vector<float>> Q(ssamp ? 6 : 0);   // (one row per draft: 1 for MTP, up to 5 for DFly2)
++        DraftWidth width(adapt && mtp_req && !rows);   // (the MTP draft's margin; DFly2 has no MTP logits)
+         if (width.enabled()) kc.k = 3;
+         int offered = kc.k;
+         auto draft = [&](const int32_t* nt, int T, int64_t mpos) {
++            if (dfly_req) {
++                // DFly2 drafts the whole block at once: the bonus is nt[T-1] at anchor mpos+T, from the last verify's
++                // row T-1 (the last accepted token: rows 0..T-1 are nt[0..T-1]).  No MTP chain, no prompt-lookup
++                // extension: the block is full.  The block writes anchor..anchor+5, so near the context's end there
++                // may be no room for it: then offer nothing and the loop takes plain single-token steps.
++                const int64_t anchor = mpos + T;
++                const int k = (int) std::min<long long>({(long long) kc.k, C - anchor - 1, r.max_new - produced});
++                if (k <= 0 || anchor + 6 > C) { offered = 0; return; }
++                float* dlgp = (ssamp && dfly_logits) ? dlg.data() : nullptr;
++                if (!m.dfly(T - 1, nt[T - 1], anchor, k, dr, err, dlgp))
++                    fatal("dfly at " + std::to_string(anchor) + ": " + err, produced, n);
++                offered = k;
++                borrowed = false;
++                if (ssamp) {
++                    // (the drafts' distributions, drawn the same way as the MTP's: row -1 to sparse_row skips the
++                    // ranked shortcut, which the DFly2 rows never populate in the engine's rank buffer)
++                    for (int i = 0; i < k; ++i) {
++                        if (sparse_sample) {
++                            sparse_row(dlg.data() + (size_t) i * V, -1, rq, sq[i]);
++                            dr[i] = Sampler::sparse_draw(sq[i], rng);
++                        } else {
++                            sampler.probs(dlg.data() + (size_t) i * V, V, rq, state, Q[i]);
++                            dr[i] = Sampler::draw(Q[i], rng);
++                        }
++                    }
++                }
++                return;
++            }
+             if (!m.mtp(nt, T, mpos, &dr[0], err, ssamp && !ranked ? mlg.data() : nullptr))
+                 fatal("mtp at " + std::to_string(mpos) + ": " + err, produced, n);
+             if (sparse_sample) {
+@@ -993,7 +1054,7 @@
+             const int64_t pos = (int64_t) state.size();
+             if (pos >= C) break;   // (the context is full: length)
+             const int kk = spec ? (int) std::min<long long>({(long long) offered, C - pos - 1, r.max_new - produced}) : 0;
+-            const int32_t vt[4] = {tok, dr[0], dr[1], dr[2]};
++            const int32_t vt[6] = {tok, dr[0], dr[1], dr[2], dr[3], dr[4]};   // (the bonus + up to 5 drafts)
+             if (!m.verify(vt, kk + 1, pos, rows && !ranked ? lgT.data() : nullptr, am, err))
+                 fatal("verify at " + std::to_string(pos) + ": " + err, produced, n);
+             state.push_back(tok);
+@@ -1056,7 +1117,7 @@
+             if (!more || !spec) continue;
+             if (width.enabled()) width.observe(borrowed ? std::min(1, kk) : kk, acc);
+             else if (adapt) kc.step(kk, acc);
+-            int32_t nt[4];
++            int32_t nt[6];   // (the kept drafts + the bonus: up to 6)
+             for (int i = 0; i < acc; ++i) nt[i] = dr[i];
+             nt[acc] = tok;
+             draft(nt, acc + 1, pos);   // (the verify's rows 0 .. acc, at pos ..)
+@@ -1070,9 +1131,9 @@
+         std::fflush(stdout);
+         std::fprintf(stderr,
+                      "maya hy4f serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "
+-                     "in %.0f ms (%.2f tok/s), drafts %lld of %lld kept (k %d at the end), %s\n",
++                     "in %.0f ms (%.2f tok/s), drafts %lld of %lld kept (%s, k %d at the end), %s\n",
+                      n, from, n - from, t1 - t0, t1 > t0 ? 1000.0 * (double) (n - from) / (t1 - t0) : 0.0, produced,
+-                     t2 - t1, t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0, d_acc, d_off, kc.k, finish);
++                     t2 - t1, t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0, d_acc, d_off, drafter, kc.k, finish);
+     }
+     return 0;
+ }
+--- a/src/hy4f/hy4f_serve.hpp
++++ b/src/hy4f/hy4f_serve.hpp
+@@ -12,6 +12,7 @@
+     std::vector<int> eos{120025};   // the tokens that end an answer (<｜hy_end:opensource｜>)
+     int chunk = 2048;               // prompt tokens per Model::prefill call (and PP line)
+     int spec = -1;                  // MTP drafts per step: -1 adaptive (1..3), 0 none, 1..3 fixed
++    int dfly_k = -1;                // DFly2 drafts per step: -1 adaptive (1..5), 0 none, 1..5 fixed
+     std::string model_name = "Hy4-flash";
+ };
+ 
+--- a/src/hy4f/hy4f_main.cpp
++++ b/src/hy4f/hy4f_main.cpp
+@@ -75,7 +75,11 @@
+         else if (a == "--image") image = next();   // replaces the prompt's image pad token 120120
+         else if (a == "--spec") spec = std::atoi(next());   // MTP drafts per step (1)
+         else if (a == "--dfly") o.dfly = next();             // the DFly2 drafter GGUF
+-        else if (a == "--dfly-k") dfk = std::atoi(next());   // DFly drafts verified per step (1..5; needs --prefill-tail 1 --verify-tail 1)
++        else if (a == "--dfly-k") {   // DFly drafts per step: auto (adaptive 1..5), 0 (none), 1..5; the driver also needs --prefill-tail 1 --verify-tail 1
++            const std::string v = next();
++            dfk = v == "auto" ? -1 : std::atoi(v.c_str());
++            so.dfly_k = dfk;   // (--serve reads the same flag: the DFly2 width for the serve loop)
++        }
+         else if (a == "--gen") gen = std::atoi(next());
+         else if (a == "--dump") o.dump_dir = next();
+         else if (a == "--max-context") o.max_context = std::atoll(next());
+@@ -105,7 +109,7 @@
+         std::fprintf(stderr, "usage: maya-hy4f --gguf SHARD1 [--gguf SHARD2] (--tokens-i32 F | --ids a,b) [--gen N] "
+                              "[--dump DIR] [--max-context N] [--gpus ..] [--split ..] [-v]\n"
+                              "       maya-hy4f --serve --gguf SHARD1 [--gguf SHARD2] [--max-context N] [--eos ID,..] "
+-                             "[--chunk N] [--spec-k auto|0..3] [--mmproj F] [--model-name NAME]\n");
++                             "[--chunk N] [--spec-k auto|0..3] [--mmproj F] [--model-name NAME] [--dfly F] [--dfly-k auto|0..5]\n");
+         return 2;
+     }
+     o.prefill_chunk = serve_mode ? so.chunk : pchunk;
+--- a/src/hy4f/hy4f_jacobi_probe.hpp
++++ b/src/hy4f/hy4f_jacobi_probe.hpp
+@@ -14,7 +14,7 @@
+ class JacobiProbe {
+     struct Step {
+         int offset, width, accepted;
+-        std::array<int32_t, 4> target{}, proposal{};
++        std::array<int32_t, 6> target{}, proposal{};   // (width+1 target rows, width proposals: up to 6/5 for DFly2)
+     };
+     struct Group {
+         int count = 0, jacobi_hit = 0, reference_count = 0, reference_hit = 0;
+@@ -36,7 +36,7 @@
+     }
+     void report(unsigned long long request, size_t prompt) const {
+         if (!enabled()) return;
+-        Group groups[4][4][2]{};
++        Group groups[6][6][2]{};   // (accepted 0..5, d 1..5: a DFly2 step's width 5 would overflow [4][4])
+         for (size_t i = 0; i + 1 < steps_.size(); ++i) {
+             const Step& old = steps_[i];
+             if (old.accepted >= old.width) continue;
+@@ -67,7 +67,7 @@
+         std::FILE* out = std::fopen(path_, "a");
+         if (!out) { std::perror("HY4F_JACOBI_STATS"); return; }
+         std::fprintf(out,"request,%llu,%zu,%zu,%zu\n",request,prompt,emitted_.size(),steps_.size());
+-        for (int a = 0; a < 3; ++a) for (int d = 1; d <= 3; ++d) for (int p = 0; p < 2; ++p) {
++        for (int a = 0; a < 6; ++a) for (int d = 1; d <= 5; ++d) for (int p = 0; p < 2; ++p) {
+             const Group& c = groups[a][d][p];
+             if (c.count) std::fprintf(out,"hits,%llu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",request,a,d,p,
+                 c.count,c.jacobi_hit,c.reference_count,c.reference_hit,c.paired_jacobi_hit,c.both,c.agree_wrong);
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -2486,7 +2486,8 @@
+ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
+     """The drafters an engine runs with, for the Monitor's Speculation: DSpark (DeepSeek's server says, MiniMax's engine
+     itself), DFlash2 or MTP (GLM's INFO dflash= / mtp=: its DFlash decode takes the request first, else MTP; CYBER-FROST's
+-    mtp=) and the prompt lookup (CYBER-FROST's INFO lookup=, DeepSeek's --suffix-draft).  Empty: drafting is off."""
++    mtp=), DFly2 (Hy4's INFO dfly=: the DFly2 drafter takes the request first, else MTP) and the prompt lookup
++    (CYBER-FROST's INFO lookup=, DeepSeek's --suffix-draft).  Empty: drafting is off."""
+     def on(v):
+         try:
+             return float(v) > 0
+@@ -2496,7 +2497,9 @@
+     ds = dspark if dspark is not None else info.get("dspark")
+     if on(ds):
+         modes.append("DSpark")
+-    if on(info.get("dflash")):
++    if on(info.get("dfly")):
++        modes.append("DFly2")
++    elif on(info.get("dflash")):
+         modes.append("DFlash2")
+     elif on(info.get("mtp")):
+         modes.append("MTP")
