@@ -1,6 +1,191 @@
+diff --git a/serve/server.py b/serve/server.py
+index 8c0a169..81cfd3a 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -2486,7 +2486,8 @@ class Detokenizer:
+ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
+     """The drafters an engine runs with, for the Monitor's Speculation: DSpark (DeepSeek's server says, MiniMax's engine
+     itself), DFlash2 or MTP (GLM's INFO dflash= / mtp=: its DFlash decode takes the request first, else MTP; CYBER-FROST's
+-    mtp=) and the prompt lookup (CYBER-FROST's INFO lookup=, DeepSeek's --suffix-draft).  Empty: drafting is off."""
++    mtp=), DFly2 (Hy4's INFO dfly=: the DFly2 drafter takes the request first, else MTP) and the prompt lookup
++    (CYBER-FROST's INFO lookup=, DeepSeek's --suffix-draft).  Empty: drafting is off."""
+     def on(v):
+         try:
+             return float(v) > 0
+@@ -2496,7 +2497,9 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
+     ds = dspark if dspark is not None else info.get("dspark")
+     if on(ds):
+         modes.append("DSpark")
+-    if on(info.get("dflash")):
++    if on(info.get("dfly")):
++        modes.append("DFly2")
++    elif on(info.get("dflash")):
+         modes.append("DFlash2")
+     elif on(info.get("mtp")):
+         modes.append("MTP")
+diff --git a/src/hy4f/hy4f.cu b/src/hy4f/hy4f.cu
+index 76f548b..4b36e52 100644
+--- a/src/hy4f/hy4f.cu
++++ b/src/hy4f/hy4f.cu
+@@ -2035,8 +2035,10 @@ bool Model::load(const Options& o, std::string& err) {
+                         (int) t->type == 8 && !std::getenv("HY4F_NO_MTP") && (o.dfly.empty() || std::getenv("HY4F_KEEP_MTP"));
+         }
+         if (!o.dfly.empty()) {
++            std::fprintf(stderr, "hy4f: dfly: opening drafter file %s\n", o.dfly.c_str());
+             d.files.emplace_back(new strata::GgufFile(o.dfly));
+             d.load_dfly_meta();
++            std::fprintf(stderr, "hy4f: dfly: drafter file parsed (layers=%d)\n", d.df_nl);
+         }
+         d.split_experts(devs);
+         d.sh.resize(d.S);
+diff --git a/src/hy4f/hy4f_dfly.inc b/src/hy4f/hy4f_dfly.inc
+index 9eb13de..8a1be91 100644
+--- a/src/hy4f/hy4f_dfly.inc
++++ b/src/hy4f/hy4f_dfly.inc
+@@ -29,11 +29,22 @@ bool df_logits = false;
+ 
+ void load_dfly_meta() {
+     const strata::GgufFile& f = *files.back();
++    std::fprintf(stderr, "hy4f: dfly: parsing drafter metadata\n");
+     const strata::MetaValue* a = f.get("general.architecture");
+     if (!a || a->s != "hy_v4_flash_dfly") throw std::runtime_error("hy4f: not a DFly GGUF (scripts/dfly_to_gguf.py)");
+-    df_nl = (int) f.get("dfly.layer_count")->u;
+-    df_mask = (int) f.get("dfly.mask_token_id")->u;
+-    if ((int) f.get("dfly.block_size")->u != DF_B) throw std::runtime_error("hy4f: DFly block size is not 6");
++    // FIX (not just logging): f.get() returns null for a missing key, and the old code dereferenced it unchecked —
++    // a drafter without the fork's dfly.* keys (the stock files carry hy_v4_flash_dfly.* instead) segfaulted here
++    // with no log line. Fail loudly with the missing key named, instead.
++    const strata::MetaValue* lc = f.get("dfly.layer_count");
++    if (!lc) throw std::runtime_error("hy4f: DFly GGUF without dfly.layer_count (this file's keys are hy_v4_flash_dfly.* — not the fork's dfly.* format)");
++    df_nl = (int) lc->u;
++    const strata::MetaValue* mk = f.get("dfly.mask_token_id");
++    if (!mk) throw std::runtime_error("hy4f: DFly GGUF without dfly.mask_token_id");
++    df_mask = (int) mk->u;
++    const strata::MetaValue* bs = f.get("dfly.block_size");
++    if (!bs) throw std::runtime_error("hy4f: DFly GGUF without dfly.block_size");
++    if ((int) bs->u != DF_B) throw std::runtime_error("hy4f: DFly block size is not 6");
++    std::fprintf(stderr, "hy4f: dfly: meta keys ok: layers=%d mask=%d block=%d\n", df_nl, df_mask, (int) bs->u);
+     strata::MetaValue v;
+     if (!f.get_full("dfly.target_layers", v)) throw std::runtime_error("hy4f: DFly GGUF without target layers");
+     df_tl.clear();
+@@ -48,10 +59,17 @@ void load_dfly_meta() {
+     df_ff = (int) T("dfly.0.ffn_gate.weight", &ff)->shape[1];
+     if (df_ff % S) throw std::runtime_error("hy4f: DFly FFN width does not split");
+     df_ncd = n_cap + 8;
++    {
++        std::string tl;
++        for (int j = 0; j < df_nl; ++j) { if (j) tl += ","; tl += std::to_string(df_tl[j]); }
++        std::fprintf(stderr, "hy4f: dfly: meta ok: layers=%d mask=%d ffn_width=%d target_layers=[%s]\n",
++                     df_nl, df_mask, df_ff, tl.c_str());
++    }
+ }
+ 
+ void load_dfly_shard(Shard& s) {
+     HY_CK(cudaSetDevice(s.dev));
++    std::fprintf(stderr, "hy4f: dfly: loading drafter shard %d (layers=%d)\n", s.g, df_nl);
+     const int g = s.g, Hl = Hd / S, h0 = g * Hl;
+     for (int i = 0; i < df_nl; ++i) {
+         const std::string P = "dfly." + std::to_string(i) + ".";
+@@ -73,6 +91,7 @@ void load_dfly_shard(Shard& s) {
+                           "dfly.final_norm.weight"})
+         up_full(s, n);
+     up_concat(s, "dfly.corr.gu", {{"dfly.corr.gate.weight", 0, -1}, {"dfly.corr.up.weight", 0, -1}});
++    std::fprintf(stderr, "hy4f: dfly: drafter shard %d loaded\n", s.g);
+ }
+ 
+ void df_alloc(Shard& s, DFShard& f) {
+@@ -207,6 +226,7 @@ void df_block_ops(Shard& s, DShard& d, DFShard& f) {
+ }
+ 
+ void df_setup() {
++    std::fprintf(stderr, "hy4f: dfly: df_setup: DT=%d DF_B=%d (DT must be >= DF_B)\n", DT, DF_B);
+     if (DT < DF_B) throw std::runtime_error("hy4f: the DFly drafter needs the -DHY4F_DT6 build (verify steps of 6 tokens)");
+     HY_CK(cudaHostAlloc((void**) &hio_d, sizeof(IoT), cudaHostAllocPortable));
+     HY_CK(cudaHostAlloc((void**) &hio_c, sizeof(IoT), cudaHostAllocPortable));
+@@ -218,11 +238,13 @@ void df_setup() {
+     df_logits = std::getenv("HY4F_DFLY_LOGITS") != nullptr;
+     dfs.resize(sh.size());
+     for (size_t i = 0; i < sh.size(); ++i) df_alloc(sh[i], dfs[i]);
++    std::fprintf(stderr, "hy4f: dfly: df_setup done (shards=%zu df_logits=%d)\n", dfs.size(), df_logits ? 1 : 0);
+ }
+ 
+ void df_capture(Shard& s) {
+     DShard& d = dsh[s.g];
+     DFShard& f = dfs[s.g];
++    std::fprintf(stderr, "hy4f: dfly: capturing drafter graphs (shard %d)\n", s.g);
+     cudaGraph_t gr = nullptr;
+     HY_CK(cudaStreamBeginCapture(s.st, cudaStreamCaptureModeThreadLocal));
+     df_block_ops(s, d, f);
+@@ -236,6 +258,7 @@ void df_capture(Shard& s) {
+         HY_CK(cudaGraphInstantiate(&f.gk[k], gr, 0));
+         HY_CK(cudaGraphDestroy(gr));
+     }
++    std::fprintf(stderr, "hy4f: dfly: drafter graphs captured (shard %d)\n", s.g);
+ }
+ 
+ int df_pick(int k) {
+diff --git a/src/hy4f/hy4f_jacobi_probe.hpp b/src/hy4f/hy4f_jacobi_probe.hpp
+index 40b6457..3c8cb29 100644
+--- a/src/hy4f/hy4f_jacobi_probe.hpp
++++ b/src/hy4f/hy4f_jacobi_probe.hpp
+@@ -14,7 +14,7 @@ namespace strata::hy4f {
+ class JacobiProbe {
+     struct Step {
+         int offset, width, accepted;
+-        std::array<int32_t, 4> target{}, proposal{};
++        std::array<int32_t, 6> target{}, proposal{};   // (width+1 target rows, width proposals: up to 6/5 for DFly2)
+     };
+     struct Group {
+         int count = 0, jacobi_hit = 0, reference_count = 0, reference_hit = 0;
+@@ -36,7 +36,7 @@ public:
+     }
+     void report(unsigned long long request, size_t prompt) const {
+         if (!enabled()) return;
+-        Group groups[4][4][2]{};
++        Group groups[6][6][2]{};   // (accepted 0..5, d 1..5: a DFly2 step's width 5 would overflow [4][4])
+         for (size_t i = 0; i + 1 < steps_.size(); ++i) {
+             const Step& old = steps_[i];
+             if (old.accepted >= old.width) continue;
+@@ -67,7 +67,7 @@ public:
+         std::FILE* out = std::fopen(path_, "a");
+         if (!out) { std::perror("HY4F_JACOBI_STATS"); return; }
+         std::fprintf(out,"request,%llu,%zu,%zu,%zu\n",request,prompt,emitted_.size(),steps_.size());
+-        for (int a = 0; a < 3; ++a) for (int d = 1; d <= 3; ++d) for (int p = 0; p < 2; ++p) {
++        for (int a = 0; a < 6; ++a) for (int d = 1; d <= 5; ++d) for (int p = 0; p < 2; ++p) {
+             const Group& c = groups[a][d][p];
+             if (c.count) std::fprintf(out,"hits,%llu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",request,a,d,p,
+                 c.count,c.jacobi_hit,c.reference_count,c.reference_hit,c.paired_jacobi_hit,c.both,c.agree_wrong);
+diff --git a/src/hy4f/hy4f_main.cpp b/src/hy4f/hy4f_main.cpp
+index 3192d7f..ca6d537 100644
+--- a/src/hy4f/hy4f_main.cpp
++++ b/src/hy4f/hy4f_main.cpp
+@@ -75,7 +75,11 @@ int main(int argc, char** argv) {
+         else if (a == "--image") image = next();   // replaces the prompt's image pad token 120120
+         else if (a == "--spec") spec = std::atoi(next());   // MTP drafts per step (1)
+         else if (a == "--dfly") o.dfly = next();             // the DFly2 drafter GGUF
+-        else if (a == "--dfly-k") dfk = std::atoi(next());   // DFly drafts verified per step (1..5; needs --prefill-tail 1 --verify-tail 1)
++        else if (a == "--dfly-k") {   // DFly drafts per step: auto (adaptive 1..5), 0 (none), 1..5; the driver also needs --prefill-tail 1 --verify-tail 1
++            const std::string v = next();
++            dfk = v == "auto" ? -1 : std::atoi(v.c_str());
++            so.dfly_k = dfk;   // (--serve reads the same flag: the DFly2 width for the serve loop)
++        }
+         else if (a == "--gen") gen = std::atoi(next());
+         else if (a == "--dump") o.dump_dir = next();
+         else if (a == "--max-context") o.max_context = std::atoll(next());
+@@ -105,7 +109,7 @@ int main(int argc, char** argv) {
+         std::fprintf(stderr, "usage: maya-hy4f --gguf SHARD1 [--gguf SHARD2] (--tokens-i32 F | --ids a,b) [--gen N] "
+                              "[--dump DIR] [--max-context N] [--gpus ..] [--split ..] [-v]\n"
+                              "       maya-hy4f --serve --gguf SHARD1 [--gguf SHARD2] [--max-context N] [--eos ID,..] "
+-                             "[--chunk N] [--spec-k auto|0..3] [--mmproj F] [--model-name NAME]\n");
++                             "[--chunk N] [--spec-k auto|0..3] [--mmproj F] [--model-name NAME] [--dfly F] [--dfly-k auto|0..5]\n");
+         return 2;
+     }
+     o.prefill_chunk = serve_mode ? so.chunk : pchunk;
+diff --git a/src/hy4f/hy4f_serve.cpp b/src/hy4f/hy4f_serve.cpp
+index f134fbe..bfc36b1 100644
 --- a/src/hy4f/hy4f_serve.cpp
 +++ b/src/hy4f/hy4f_serve.cpp
-@@ -502,11 +502,12 @@
+@@ -502,11 +502,12 @@ struct Sampler {
      }
  };
  
@@ -14,7 +199,7 @@
      std::deque<std::pair<int, int>> h;   // (drafts offered, kept) per step
      double rate(int j, int& n) const {   // P(draft j kept | drafts 0..j-1 kept, j offered)
          int seen = 0, kept = 0;
-@@ -522,8 +523,8 @@
+@@ -522,8 +523,8 @@ struct KCtl {
          const double r = rate(k - 1, n);
          if (n < 8) return;
          const int was = k;
@@ -25,7 +210,7 @@
          else if (k == 2 && r < 0.3) --k;
          if (k != was) h.clear();
      }
-@@ -535,6 +536,10 @@
+@@ -535,7 +536,13 @@ int serve(Model& m, const ServeOptions& so) {
      const int V = m.vocab();
      const long long C = m.max_context();
      const int CH = std::max(1, so.chunk);
@@ -34,9 +219,12 @@
 +    // (a sampled request without HY4F_DFLY_LOGITS: see below), and then MTP.  --spec-k 0 turns both off.
 +    const bool dfly = m.has_dfly() && so.spec != 0 && so.dfly_k != 0;
      const bool mtp = m.has_mtp() && so.spec != 0;
++    std::fprintf(stderr, "hy4f: serve: drafter select: has_dfly=%d dfly=%d has_mtp=%d mtp=%d dfly_k=%d spec=%d\n",
++                 m.has_dfly() ? 1 : 0, dfly ? 1 : 0, m.has_mtp() ? 1 : 0, mtp ? 1 : 0, so.dfly_k, so.spec);
      std::string err;
      {   // the prefill arena for --chunk tokens, set up before READY (a card too full for it fails here, not mid-request)
-@@ -576,9 +581,16 @@
+         const int32_t bos = 120000;
+@@ -576,9 +583,16 @@ int serve(Model& m, const ServeOptions& so) {
                       now_ms() - started, ok ? "ready" : "on-demand");
          if (!ok) std::fprintf(stderr, "maya hy4f serve: host prefix prealloc failed (%s)\n", err.c_str());
      }
@@ -55,7 +243,7 @@
      if (m.has_vision())   // (serve/hy4_vision.py's Geometry.from_info; the mmproj's limits, hy4f_vision.hpp)
          std::printf("INFO vision=hy4 image_token=120120 image_start=120118 image_end=120119 vision_patch=16 "
                      "vision_merge=2 vision_min_pixels=4096 vision_max_pixels=4194304\n");
-@@ -608,7 +620,7 @@
+@@ -608,7 +622,7 @@ int serve(Model& m, const ServeOptions& so) {
      size_t saved_prompt = 0;
      bool prefix_mark = std::getenv("HY4F_PREFIX_CHECKPOINT") != nullptr;
      std::string line;
@@ -64,7 +252,7 @@
      struct Held {
          long long start, n;
          uint64_t hash;
-@@ -864,6 +876,15 @@
+@@ -864,6 +878,17 @@ int serve(Model& m, const ServeOptions& so) {
              std::fflush(stdout);
              continue;
          }
@@ -73,14 +261,16 @@
 +        // first (hy4f.hpp's dfly(): "After prefill, verify the prompt's last token alone (row 0) first").  One token,
 +        // before mark(): the mark then holds the state the drafts read.
 +        if (dfly && r.max_new > 0) {
++            std::fprintf(stderr, "hy4f: serve: dfly priming verify at %lld\n", (long long) (n - 1));
 +            int32_t pam = 0;
 +            if (!m.verify(r.ids.data() + (n - 1), 1, (int64_t) (n - 1), nullptr, &pam, err))
 +                fatal("dfly prime at " + std::to_string(n - 1) + ": " + err, 0, n);
++            std::fprintf(stderr, "hy4f: serve: dfly priming verify ok\n");
 +        }
          if (mark_ok && !full_hit && !m.mark(err, boundary(from) && boundary(n), cold_aligned && boundary(n))) {   // (the rings at the prompt's end: the next turn may go back here)
              std::fprintf(stderr, "maya hy4f serve: no copy of the rings (%s) - a turn that departs from the answer "
                                   "reads its prompt again\n", err.c_str());
-@@ -878,11 +899,22 @@
+@@ -878,11 +903,22 @@ int serve(Model& m, const ServeOptions& so) {
          const char* finish = "length";
          bool in_think = r.think_budget > 0 && r.think_end >= 0;
          long long d_acc = 0, d_off = 0;
@@ -107,7 +297,7 @@
          auto stat_line = [&]() {
              const double ms = now_ms() - t1;
              std::printf("STAT tok_s=%.2f ms_tok=%.2f", ms > 0 ? 1000.0 * (double) produced / ms : 0.0,
-@@ -897,7 +929,7 @@
+@@ -897,7 +933,7 @@ int serve(Model& m, const ServeOptions& so) {
          // the token for a row: drawn from the target (greedy without a bias / penalty: the verify's argmax), then the
          // thinking budget or WRAP closing an open reasoning block
          const bool sparse_sample = std::getenv("HY4F_SPARSE_SAMPLE") && r.temperature > 0.f && r.top_k > 0 && r.top_k <= 256;
@@ -116,7 +306,7 @@
          m.set_greedy_draft_head(r.temperature <= 0.0f);
          const bool ranked=m.set_ranked_output(sparse_sample && r.top_k<=64 && r.bias.empty() &&
              !(r.pen_n && (r.pen_repeat!=1.f || r.pen_freq!=0.f || r.pen_present!=0.f)));
-@@ -915,7 +947,7 @@
+@@ -915,7 +951,7 @@ int serve(Model& m, const ServeOptions& so) {
              return t;
          };
          // one token out: false when the answer ends with it (an end token, max_new)
@@ -125,7 +315,7 @@
          JacobiProbe jacobi(spec && !rows);
          bool borrowed = false;
          auto emit = [&](int t) -> bool {
-@@ -937,21 +969,50 @@
+@@ -937,21 +973,50 @@ int serve(Model& m, const ServeOptions& so) {
          int tok = pick(lg.data(), amx0);   // the next token: drawn, not yet in the cache
          bool more = !in.stop.load() && emit(tok);
          if (in.stop.load()) finish = "cancel";
@@ -180,7 +370,7 @@
              if (!m.mtp(nt, T, mpos, &dr[0], err, ssamp && !ranked ? mlg.data() : nullptr))
                  fatal("mtp at " + std::to_string(mpos) + ": " + err, produced, n);
              if (sparse_sample) {
-@@ -993,7 +1054,7 @@
+@@ -993,7 +1058,7 @@ int serve(Model& m, const ServeOptions& so) {
              const int64_t pos = (int64_t) state.size();
              if (pos >= C) break;   // (the context is full: length)
              const int kk = spec ? (int) std::min<long long>({(long long) offered, C - pos - 1, r.max_new - produced}) : 0;
@@ -189,7 +379,7 @@
              if (!m.verify(vt, kk + 1, pos, rows && !ranked ? lgT.data() : nullptr, am, err))
                  fatal("verify at " + std::to_string(pos) + ": " + err, produced, n);
              state.push_back(tok);
-@@ -1056,7 +1117,7 @@
+@@ -1056,7 +1121,7 @@ int serve(Model& m, const ServeOptions& so) {
              if (!more || !spec) continue;
              if (width.enabled()) width.observe(borrowed ? std::min(1, kk) : kk, acc);
              else if (adapt) kc.step(kk, acc);
@@ -198,7 +388,7 @@
              for (int i = 0; i < acc; ++i) nt[i] = dr[i];
              nt[acc] = tok;
              draft(nt, acc + 1, pos);   // (the verify's rows 0 .. acc, at pos ..)
-@@ -1070,9 +1131,9 @@
+@@ -1070,9 +1135,9 @@ int serve(Model& m, const ServeOptions& so) {
          std::fflush(stdout);
          std::fprintf(stderr,
                       "maya hy4f serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "
@@ -210,9 +400,11 @@
      }
      return 0;
  }
+diff --git a/src/hy4f/hy4f_serve.hpp b/src/hy4f/hy4f_serve.hpp
+index 33ad2ca..54a6227 100644
 --- a/src/hy4f/hy4f_serve.hpp
 +++ b/src/hy4f/hy4f_serve.hpp
-@@ -12,6 +12,7 @@
+@@ -12,6 +12,7 @@ struct ServeOptions {
      std::vector<int> eos{120025};   // the tokens that end an answer (<｜hy_end:opensource｜>)
      int chunk = 2048;               // prompt tokens per Model::prefill call (and PP line)
      int spec = -1;                  // MTP drafts per step: -1 adaptive (1..3), 0 none, 1..3 fixed
@@ -220,79 +412,3 @@
      std::string model_name = "Hy4-flash";
  };
  
---- a/src/hy4f/hy4f_main.cpp
-+++ b/src/hy4f/hy4f_main.cpp
-@@ -75,7 +75,11 @@
-         else if (a == "--image") image = next();   // replaces the prompt's image pad token 120120
-         else if (a == "--spec") spec = std::atoi(next());   // MTP drafts per step (1)
-         else if (a == "--dfly") o.dfly = next();             // the DFly2 drafter GGUF
--        else if (a == "--dfly-k") dfk = std::atoi(next());   // DFly drafts verified per step (1..5; needs --prefill-tail 1 --verify-tail 1)
-+        else if (a == "--dfly-k") {   // DFly drafts per step: auto (adaptive 1..5), 0 (none), 1..5; the driver also needs --prefill-tail 1 --verify-tail 1
-+            const std::string v = next();
-+            dfk = v == "auto" ? -1 : std::atoi(v.c_str());
-+            so.dfly_k = dfk;   // (--serve reads the same flag: the DFly2 width for the serve loop)
-+        }
-         else if (a == "--gen") gen = std::atoi(next());
-         else if (a == "--dump") o.dump_dir = next();
-         else if (a == "--max-context") o.max_context = std::atoll(next());
-@@ -105,7 +109,7 @@
-         std::fprintf(stderr, "usage: maya-hy4f --gguf SHARD1 [--gguf SHARD2] (--tokens-i32 F | --ids a,b) [--gen N] "
-                              "[--dump DIR] [--max-context N] [--gpus ..] [--split ..] [-v]\n"
-                              "       maya-hy4f --serve --gguf SHARD1 [--gguf SHARD2] [--max-context N] [--eos ID,..] "
--                             "[--chunk N] [--spec-k auto|0..3] [--mmproj F] [--model-name NAME]\n");
-+                             "[--chunk N] [--spec-k auto|0..3] [--mmproj F] [--model-name NAME] [--dfly F] [--dfly-k auto|0..5]\n");
-         return 2;
-     }
-     o.prefill_chunk = serve_mode ? so.chunk : pchunk;
---- a/src/hy4f/hy4f_jacobi_probe.hpp
-+++ b/src/hy4f/hy4f_jacobi_probe.hpp
-@@ -14,7 +14,7 @@
- class JacobiProbe {
-     struct Step {
-         int offset, width, accepted;
--        std::array<int32_t, 4> target{}, proposal{};
-+        std::array<int32_t, 6> target{}, proposal{};   // (width+1 target rows, width proposals: up to 6/5 for DFly2)
-     };
-     struct Group {
-         int count = 0, jacobi_hit = 0, reference_count = 0, reference_hit = 0;
-@@ -36,7 +36,7 @@
-     }
-     void report(unsigned long long request, size_t prompt) const {
-         if (!enabled()) return;
--        Group groups[4][4][2]{};
-+        Group groups[6][6][2]{};   // (accepted 0..5, d 1..5: a DFly2 step's width 5 would overflow [4][4])
-         for (size_t i = 0; i + 1 < steps_.size(); ++i) {
-             const Step& old = steps_[i];
-             if (old.accepted >= old.width) continue;
-@@ -67,7 +67,7 @@
-         std::FILE* out = std::fopen(path_, "a");
-         if (!out) { std::perror("HY4F_JACOBI_STATS"); return; }
-         std::fprintf(out,"request,%llu,%zu,%zu,%zu\n",request,prompt,emitted_.size(),steps_.size());
--        for (int a = 0; a < 3; ++a) for (int d = 1; d <= 3; ++d) for (int p = 0; p < 2; ++p) {
-+        for (int a = 0; a < 6; ++a) for (int d = 1; d <= 5; ++d) for (int p = 0; p < 2; ++p) {
-             const Group& c = groups[a][d][p];
-             if (c.count) std::fprintf(out,"hits,%llu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",request,a,d,p,
-                 c.count,c.jacobi_hit,c.reference_count,c.reference_hit,c.paired_jacobi_hit,c.both,c.agree_wrong);
---- a/serve/server.py
-+++ b/serve/server.py
-@@ -2486,7 +2486,8 @@
- def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
-     """The drafters an engine runs with, for the Monitor's Speculation: DSpark (DeepSeek's server says, MiniMax's engine
-     itself), DFlash2 or MTP (GLM's INFO dflash= / mtp=: its DFlash decode takes the request first, else MTP; CYBER-FROST's
--    mtp=) and the prompt lookup (CYBER-FROST's INFO lookup=, DeepSeek's --suffix-draft).  Empty: drafting is off."""
-+    mtp=), DFly2 (Hy4's INFO dfly=: the DFly2 drafter takes the request first, else MTP) and the prompt lookup
-+    (CYBER-FROST's INFO lookup=, DeepSeek's --suffix-draft).  Empty: drafting is off."""
-     def on(v):
-         try:
-             return float(v) > 0
-@@ -2496,7 +2497,9 @@
-     ds = dspark if dspark is not None else info.get("dspark")
-     if on(ds):
-         modes.append("DSpark")
--    if on(info.get("dflash")):
-+    if on(info.get("dfly")):
-+        modes.append("DFly2")
-+    elif on(info.get("dflash")):
-         modes.append("DFlash2")
-     elif on(info.get("mtp")):
-         modes.append("MTP")
